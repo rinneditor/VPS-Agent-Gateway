@@ -4,6 +4,10 @@
 </h1>
 
 <p align="center">
+  <strong>简体中文</strong> · <a href="README.en.md">English</a>
+</p>
+
+<p align="center">
   <strong>让 Agent 和浏览器一起在 VPS 上运行。</strong><br>
   Claude Code · Codex · Antigravity
 </p>
