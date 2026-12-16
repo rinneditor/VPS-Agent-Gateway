@@ -416,6 +416,7 @@ function RouteSettings({
   );
 }
 function App() {
+  const [updatingApp, setUpdatingApp] = useState(false);
   const [nodes, setNodes] = useState<View[]>([]),
     [selected, select] = useState(""),
     [modal, setModal] = useState<Modal>(),
@@ -437,6 +438,7 @@ function App() {
   const info = view?.info,
     rdp = view?.rdp,
     d = info?.desktop,
+    gatewayOnly = !rdp && !(view?.desktopAvailable ?? (d && d.status !== "unconfigured")),
     profiles = view?.profiles,
     runs = view?.runs;
   const popup = (v: string) => {
@@ -691,6 +693,18 @@ function App() {
           <KeyRound />
           生成 SSH 密钥对
         </button>
+        <button className="add plain keyEntry" disabled={updatingApp} title="检查 VAG Desktop 的 GitHub 正式版"
+          onClick={async () => {
+            setUpdatingApp(true);
+            try {
+              await window.vag.call("checkDesktopUpdate");
+            } finally {
+              setUpdatingApp(false);
+            }
+          }}>
+          <RefreshCw />
+          {updatingApp ? "正在检查或更新…" : "检查更新"}
+        </button>
         <div className="railFoot">
           <span>
             <i className={count ? "online" : "offline"} /> {count} / {nodes.length} 在线
@@ -816,7 +830,7 @@ function App() {
                   )}
                 </div>
                 <h2>
-                  {rdp?.embedded
+                  {gatewayOnly ? "轻量授权盒" : rdp?.embedded
                     ? "桌面会话"
                     : rdp?.stage === "opened"
                       ? "已唤起远程桌面"
@@ -825,7 +839,7 @@ function App() {
                         : "远程桌面"}
                 </h2>
                 <p>
-                  {rdp?.port
+                  {gatewayOnly ? "在远端浏览器中登录 CLI，无需安装远程桌面。" : rdp?.port
                     ? "127.0.0.1:" + rdp.port + " · TLS 已核验"
                     : online
                       ? d
@@ -834,7 +848,12 @@ function App() {
                       : "连接时自动核验 SSH 主机与 RDP 证书"}
                 </p>
                 <div>
-                  {rdp?.embedded ? (
+                  {gatewayOnly ? (
+                    <button className="primary" disabled={view.state === "connecting" || view.state === "retry"} onClick={openBox}>
+                      <PanelTop />
+                      {online ? "选择账号槽位" : "连接并打开授权盒"}
+                    </button>
+                  ) : rdp?.embedded ? (
                     <>
                       <button className="primary" onClick={() => setManage(false)}>
                         <Monitor />
@@ -849,14 +868,6 @@ function App() {
                         复制地址
                       </button>
                       <button onClick={() => call("endRdp")}>断开转发</button>
-                    </>
-                  ) : online && d?.status === "unconfigured" ? (
-                    <>
-                      <button className="primary" onClick={() => setInit({ id: node.id, auto: false })}>
-                        <Monitor />
-                        部署远程桌面
-                      </button>
-                      <button onClick={() => call("setup")}>复制安装命令</button>
                     </>
                   ) : (
                     <>
@@ -894,6 +905,23 @@ function App() {
                 <span>所在时区</span>
                 <strong>{info?.timezone || "待获取"}</strong>
               </div>
+              {gatewayOnly ? (
+                <>
+                  <div>
+                    <Gauge />
+                    <span>网关 · {gatewayRoute}</span>
+                    <strong>{online && view.gatewayMs ? view.gatewayMs + " ms" : labels[view.state]}</strong>
+                  </div>
+                  <button className="metric" disabled={view.state === "connecting" || view.state === "retry"}
+                    onClick={() => setInit({ id: node.id, auto: false })}>
+                    <Monitor />
+                    <span>远程桌面 · 可选</span>
+                    <strong>检查与安装</strong>
+                    <ChevronRight />
+                  </button>
+                </>
+              ) : (
+                <>
               <button
                 className="metric"
                 disabled={checking}
@@ -929,9 +957,11 @@ function App() {
                 </strong>
                 <ChevronRight />
               </button>
+                </>
+              )}
             </div>
           </section>
-          {online && d && !d.ready && <div className="warning">{d.detail}</div>}
+          {online && d && d.status !== "unconfigured" && !d.ready && <div className="warning">{d.detail}</div>}
           <div className="box">
             <div className="tabs">
               <div className="segments" role="group" aria-label="节点管理">
@@ -949,6 +979,9 @@ function App() {
                   </button>
                 ))}
               </div>
+              {tab === 2 && online && gatewayOnly && (
+                <button onClick={() => call("setup")}><Copy />复制桌面安装命令</button>
+              )}
               {tab === 0 && online && (
                 <button onClick={create}>
                   <Plus />
@@ -1118,12 +1151,12 @@ function App() {
             </div>
           </div>
           <footer>
-            <span title="内嵌桌面使用专用账户自动登录，外部客户端需手动登录。">
+            <span title={gatewayOnly ? "授权页面在远端节点中打开" : "内嵌桌面使用专用账户自动登录，外部客户端需手动登录。"}>
               <ShieldCheck />
-              内嵌桌面自动登录
+              {gatewayOnly ? "远端浏览器授权" : "内嵌桌面自动登录"}
             </span>
             <span title="网关请求耗时包含服务端处理时间">
-              {online && view.gatewayMs && "网关 · " + gatewayRoute + " " + view.gatewayMs + " ms · "}
+              {!gatewayOnly && online && view.gatewayMs && "网关 · " + gatewayRoute + " " + view.gatewayMs + " ms · "}
               {view.last
                 ? (online ? "更新于 " : "数据已过期 · ") + time(view.last)
                 : "关闭窗口后保留托盘连接"}

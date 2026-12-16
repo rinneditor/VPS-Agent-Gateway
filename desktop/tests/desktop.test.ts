@@ -1236,3 +1236,33 @@ test("VPB upgrades require confirmation and re-read the installed hash", async (
     assert.throws(() => validate(false, op, { id: "one", source: "script" }));
   }
 });
+
+import { desktopRelease, stageInstaller } from "../electron/updater";
+test("desktop updates accept only newer stable installers from the fixed repository", () => {
+  const asset = { name: "VAG-Desktop-Setup-1.10.0.exe", size: 4, digest: "sha256:" + "a".repeat(64) };
+  const release = { tag_name: "v1.10.0", draft: false, prerelease: false, assets: [asset] };
+  assert.equal(desktopRelease("1.9.9", release)?.url,
+    "https://github.com/rinneditor/VPS-Agent-Gateway/releases/download/v1.10.0/" + asset.name);
+  assert.equal(desktopRelease("1.10.0", release), undefined);
+  assert.equal(desktopRelease("2.0.0", release), undefined);
+  assert.throws(() => desktopRelease("1.0.0", { ...release, prerelease: true }));
+  assert.throws(() => desktopRelease("1.0.0", { ...release, assets: [{ ...asset, digest: "" }] }));
+  assert.throws(() => desktopRelease("1.0.0", { ...release, tag_name: "../bad" }));
+  assert.throws(() => validate(true, "checkDesktopUpdate", {}));
+  assert.throws(() => validate(false, "checkDesktopUpdate", { url: "bad" }));
+  assert.deepEqual(validate(false, "checkDesktopUpdate", {}), {});
+});
+test("installer is staged only after exact size and SHA-256 verification", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vag-update-test-"));
+  try {
+    const expected = { size: 4, hash: createHash("sha256").update("test").digest("hex") };
+    for (const data of ["abc", "testx", "fake"]) {
+      await assert.rejects(stageInstaller(dir, new Response(data), expected, () => {}));
+      assert.deepEqual(readdirSync(dir), []);
+    }
+    const exe = await stageInstaller(dir, new Response("test"), expected, () => {});
+    assert.equal(readFileSync(exe, "utf8"), "test");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

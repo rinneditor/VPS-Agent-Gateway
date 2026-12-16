@@ -52,9 +52,15 @@ const entry = pathToFileURL(ui).href;
 function send(win: BrowserWindow, event: Notice) {
   if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send("vag:event", event);
 }
+let trayModes = "";
 function notify() {
   if (exiting || !main) return;
   send(main, { type: "nodes", nodes: [...nodes.values()].map((x) => x.monitor.view) });
+  const modes = [...nodes.values()].map(x => x.monitor.view.desktopAvailable ? "1" : "0").join("");
+  if (tray && modes !== trayModes) {
+    trayModes = modes;
+    menu();
+  }
   tray?.setToolTip(
     "VAG Desktop · " +
       [...nodes.values()].filter((x) => x.monitor.view.state === "online").length +
@@ -100,6 +106,7 @@ function windowFor(login: boolean) {
 }
 function add(node: NodeConfig) {
   const monitor = new Monitor(node, notify, () => main.isVisible() && !main.isMinimized());
+  monitor.view.desktopAvailable = !!store.records.get(node.id)?.fingerprint;
   if (isVpb(node))
     bindVpb(
       node,
@@ -141,11 +148,11 @@ function menu() {
       { label: "打开 VAG Desktop", click: show },
       { type: "separator" },
       ...[...nodes.values()].map(({ monitor: m }) => ({
-        label: "远程桌面 · " + m.view.config.name.replaceAll("&", "&&"),
+        label: (m.view.desktopAvailable ? "远程桌面 · " : "管理节点 · ") + m.view.config.name.replaceAll("&", "&&"),
         click: () => {
           show();
           send(main, { type: "openDesktop", id: m.view.config.id });
-          if (!m.view.rdp)
+          if (m.view.desktopAvailable && !m.view.rdp)
             void command("rdp", { id: m.view.config.id }).catch((e) => {
               if (errorCode(e) !== "DECLINED") {
                 m.view.desktopError = errorCode(e);
@@ -180,7 +187,66 @@ async function quit() {
   done = true;
   app.quit();
 }
+import { desktopRelease, latestUrl, stageInstaller } from "./updater";
+import { net } from "electron";
+import { mkdtemp } from "node:fs/promises";
+import { spawn as startInstaller } from "node:child_process";
+import { once as waitForEvent } from "node:events";
+
+let checkingUpdate = false;
+async function checkDesktopUpdate() {
+  if (checkingUpdate) return;
+  checkingUpdate = true;
+  const current = app.getVersion();
+  let installing = false;
+  try {
+    const response = await net.fetch(latestUrl, {
+      credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw Error("Release unavailable");
+    const asset = desktopRelease(current, await response.json());
+    if (exiting) return;
+    if (!asset) {
+      await dialog.showMessageBox(main, { message: "暂无更新", detail: "VAG Desktop · v" + current });
+      return;
+    }
+    const choice = await dialog.showMessageBox(main, {
+      message: "发现新版 VAG Desktop · v" + asset.version,
+      detail: "当前版本 v" + current + "。将下载约 " + Math.ceil(asset.size / 1048576) +
+        " MB，校验通过后会断开会话、自动安装并重启应用。请先保存工作。",
+      buttons: ["立即更新", "稍后"], cancelId: 1, defaultId: 1,
+    });
+    if (choice.response !== 0 || exiting) return;
+    installing = true;
+    if (!app.isPackaged || imports.size) throw Error("Busy");
+    const dir = await mkdtemp(join(app.getPath("temp"), "vag-update-"));
+    const download = await net.fetch(asset.url, { credentials: "omit", signal: AbortSignal.timeout(600000) });
+    const exe = await stageInstaller(dir, download, asset, ratio => {
+      if (exiting) throw Error("Closing");
+      main.setProgressBar(ratio);
+    });
+    if (exiting || imports.size) throw Error("Busy");
+    const child = startInstaller(exe, ["/S", "--updated", "--force-run"], {
+      detached: true, stdio: "ignore", windowsHide: true,
+    });
+    await waitForEvent(child, "spawn");
+    child.unref();
+    await quit();
+  } catch {
+    if (!exiting) await dialog.showMessageBox(main, {
+      type: "warning",
+      message: installing ? "未能启动更新" : "无法检查更新",
+      detail: installing ? "请等待节点部署完成，并检查网络、磁盘空间和安装包完整性后重试。" :
+        "请检查 GitHub 连接，或稍后重试。仅支持提供 SHA-256 校验值的正式版。",
+    });
+  } finally {
+    checkingUpdate = false;
+    if (!main.isDestroyed()) main.setProgressBar(-1);
+  }
+}
+
 async function command(op: string, a: Record<string, unknown>) {
+  if (op === "checkDesktopUpdate") return checkDesktopUpdate();
   if (op === "init") {
     notify();
     return;
@@ -492,7 +558,16 @@ async function boot() {
             );
             return { ok: true, update };
           }
-          if (op === "inspectNode") return { ok: true, inventory: await inspectNode(node, job.signal) };
+          const updateDesktop = (status: string) => {
+            if (status === "blocked") return;
+            entry.monitor.view.desktopAvailable = status === "ready";
+            notify();
+          };
+          if (op === "inspectNode") {
+            const inventory = await inspectNode(node, job.signal);
+            updateDesktop(inventory.desktop);
+            return { ok: true, inventory };
+          }
           const plan = {
             gateway: a.gateway === true,
             desktop: a.desktop === true,
@@ -521,6 +596,7 @@ async function boot() {
           const inventory = await deployNode(node, job.signal, plan, (phase) =>
             send(main, { type: "deployProgress", id, phase }),
           );
+          updateDesktop(inventory.desktop);
           if (entry.monitor.view.state === "online") await entry.monitor.refresh().catch(() => {});
           return { ok: true, inventory };
         } finally {

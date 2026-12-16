@@ -129,6 +129,7 @@ export class Monitor {
     const auth = Object.fromEntries(
       Object.entries(this.view.auth).filter(([k]) => profiles.some((p) => profileKey(p) === k)),
     );
+    if (info.desktop) this.view.desktopAvailable = info.desktop.status !== "unconfigured";
     Object.assign(this.view, { info, profiles, runs, auth, gatewayMs, last: Date.now(), error: undefined });
     this.mark(runs);
     this.notify();

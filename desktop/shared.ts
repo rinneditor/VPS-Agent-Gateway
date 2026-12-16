@@ -48,6 +48,7 @@ export type RouteCheck =
   | { status: "ok"; ms: number; at: number; protocol?: Exclude<VpbProtocol, "auto"> }
   | { status: "failed"; code: string; at: number };
 export interface View {
+  desktopAvailable?: boolean;
   vpbActive?: Exclude<VpbProtocol, "auto">;
   gatewayMs?: number;
   desktopCheck?: RouteCheck;
@@ -99,6 +100,7 @@ export type Notice =
       message: string;
     };
 export const mainOps = [
+  "checkDesktopUpdate",
   "init",
   "save",
   "pickIdentity",

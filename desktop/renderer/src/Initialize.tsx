@@ -15,7 +15,7 @@ const steps = {
   desktop: "正在安装 XFCE 和 xrdp",
   account: "正在配置独立桌面用户",
   vpb: "正在安装并验证 VPB",
-  verify: "正在验证网关和桌面状态",
+  verify: "正在验证所选组件",
 };
 const components = [
   ["gateway", "VAG 服务端", Server],
@@ -63,13 +63,7 @@ export function Initialize({
     setNotice("");
     setState(s);
     const gateway = s.gateway === "missing" && s.desktop !== "blocked";
-    const desktop = s.desktop === "missing" && (gateway || s.gateway === "ready");
-    select({
-      gateway,
-      desktop,
-      account: (desktop || s.desktop === "ready") && s.account === "missing" && s.gateway !== "blocked",
-      vpb: false,
-    });
+    select({ ...empty, gateway });
   }
   async function inspect(automatic = false) {
     setPhase("inspect");
@@ -115,6 +109,7 @@ export function Initialize({
     account: (plan.gateway || state?.gateway === "ready") && (plan.desktop || state?.desktop === "ready"),
     vpb: direct,
   };
+  const showAccount = plan.desktop || state?.desktop !== "missing";
   const selected = Object.values(plan).some(Boolean);
   return (
     <div className="mask">
@@ -143,12 +138,13 @@ export function Initialize({
           <>
             <div className="initList">
               {components.map(([key, label, Icon]) => {
+                if (key === "account" && !showAccount) return null;
                 const enabled =
                   canUse && state[key] === "missing" && allowed[key] && !done && !phase && !error;
                 return (
-                  <label key={key}>
+                  <label key={key} className={key === "account" ? "subOption" : ""}>
                     <Icon />
-                    <span>{label}</span>
+                    <span>{label}{key !== "gateway" && state[key] === "missing" && <small className="optional">可选</small>}</span>
                     <small className={state[key]}>{status[state[key]]}</small>
                     {state[key] === "ready" ? (
                       <CheckCircle2 className="ready" />
@@ -211,6 +207,7 @@ export function Initialize({
                         安装 Node.js、Chrome 和系统依赖。{!state.swap && "将创建约 2 GiB Swap 并写入 fstab。"}
                       </small>
                     )}
+                    {!showAccount && <small>只安装网关即可使用授权盒和管理账号，之后可随时加装桌面。</small>}
                     {plan.desktop && <small>桌面仅监听 VPS 回环地址，通过 SSH 连接。</small>}
                     {plan.account && <small>创建无 sudo 权限的独立用户 vag-desktop。</small>}
                     {plan.vpb && (
@@ -219,15 +216,15 @@ export function Initialize({
                     {!direct && state.vpb === "missing" && (
                       <small>请在节点设置中选择 VPB 加速进行安装。</small>
                     )}
-                    {state.account === "blocked" && (
+                    {showAccount && state.account === "blocked" && (
                       <small>
                         自动登录需要关闭 SSH 密码和键盘交互登录，且不能有冲突账户。VAG 不修改 SSH 策略。
                       </small>
                     )}
-                    {components.some(([k]) => state[k] === "blocked") && (
+                    {components.some(([k]) => (k !== "account" || showAccount) && state[k] === "blocked") && (
                       <small>“需检查”表示服务异常、端口占用或状态不明，自动部署会跳过该项。</small>
                     )}
-                    {!selected && <small>已有组件会保留。仅勾选需要新增的组件。</small>}
+                    {!selected && showAccount && <small>已有组件会保留。仅勾选需要新增的组件。</small>}
                   </>
                 )}
               </div>
@@ -253,16 +250,16 @@ export function Initialize({
               重新检测
             </button>
           )}
-          <button disabled={!!phase || !!updating} onClick={close}>
-            {done ? "完成" : "关闭"}
+          <button className={!selected && state?.gateway === "ready" ? "primary" : ""} disabled={!!phase || !!updating} onClick={close}>
+            {done ? "完成" : !selected && state?.gateway === "ready" && !showAccount ? "仅使用网关" : "关闭"}
           </button>
-          {!done && (
+          {!done && selected && (
             <button
               className="primary"
               disabled={!!updating || !canUse || !!error || !!phase || !selected}
               onClick={deploy}
             >
-              一键部署
+              {plan.gateway && !plan.desktop && !plan.vpb ? "仅安装网关" : "部署所选组件"}
             </button>
           )}
         </div>

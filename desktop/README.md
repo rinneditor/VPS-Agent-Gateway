@@ -1,13 +1,15 @@
 # VAG Desktop
 
-通过服务器地址或本机 OpenSSH 别名连接自己的 VPS，直接打开远程桌面。主界面另有账号槽位、活跃任务和节点信息。
+通过服务器地址或本机 OpenSSH 别名连接自己的 VPS。初始化时默认只安装网关，即可使用轻量授权盒和管理账号槽位。远程桌面可按需加装。
 
 ## 安装与校验
+
+从 v1.0.0 升级需要手动安装一次。自 v1.0.1 起，在侧栏点击「检查更新」，发现正式版后点击「立即更新」即可下载并校验安装包。安装会断开会话并重启应用，请先保存工作。
 
 下载 Windows x64 安装器和同名的 `.sha256` 校验文件，放在同一目录。升级前请从托盘退出旧版。安装器尚未签名，请在下载目录打开 PowerShell，校验通过后再运行安装器。
 
 ```powershell
-$setup = Get-Item '.\VAG-Desktop-Setup-1.0.0.exe'
+$setup = Get-Item '.\VAG-Desktop-Setup-1.0.1.exe'
 $expected = (Get-Content -LiteralPath ($setup.FullName + '.sha256') -Raw).Trim().Split(' ')[0]
 if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash -ne $expected) {
     throw '安装器校验失败'
@@ -100,4 +102,4 @@ npm run package
 
 如需本地调试，在上面的构建流程中把最后一行换成 `npm run build` 和 `npm start`。首次启动或打包前如缺少 Electron 二进制，执行 `node node_modules/electron/install.js`。
 
-Windows x64 使用系统 .NET Framework 编译器构建原生宿主。首次构建会从官方 GitHub 发行页获取固定版本的 sing-box，验证压缩包与核心文件摘要。离线构建可以事先准备 `desktop/node_modules/.cache/vag-core/sing-box-1.14.9-windows-amd64.zip`。`npm run package` 在仓库根目录的 `release/` 生成 NSIS 安装器、blockmap、SHA-256 和 `win-unpacked/`。普通安装运行 `VAG Desktop Setup 1.0.0.exe`，免安装使用 `win-unpacked/VAG Desktop.exe` 并保留同目录文件。升级前从托盘退出旧版本。节点和用户确认过的指纹存在当前用户的私有配置目录，Windows 默认位置为 `%USERPROFILE%\.vag-desktop\private\nodes.json`。不会把本机配置和密钥打进分发包。应用未单独做代码签名。当前便携包构建和图形验收目标为 Windows x64。
+Windows x64 使用系统 .NET Framework 编译器构建原生宿主。首次构建会从官方 GitHub 发行页获取固定版本的 sing-box，验证压缩包与核心文件摘要。离线构建可以事先准备 `desktop/node_modules/.cache/vag-core/sing-box-1.14.9-windows-amd64.zip`。`npm run package` 在仓库根目录的 `release/` 生成 NSIS 安装器、blockmap、SHA-256 和 `win-unpacked/`。普通安装运行 `VAG Desktop Setup 1.0.1.exe`，免安装使用 `win-unpacked/VAG Desktop.exe` 并保留同目录文件。升级前从托盘退出旧版本。节点和用户确认过的指纹存在当前用户的私有配置目录，Windows 默认位置为 `%USERPROFILE%\.vag-desktop\private\nodes.json`。不会把本机配置和密钥打进分发包。应用未单独做代码签名。当前便携包构建和图形验收目标为 Windows x64。

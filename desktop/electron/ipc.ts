@@ -43,7 +43,7 @@ export function validate(login: boolean, op: unknown, raw: unknown) {
   } else if (op === "generateKey" || op === "copyPublicKey" || op === "showPublicKey") {
     keys = ["name"];
     keyLabel(a.name);
-  } else if (op !== "init" && op !== "quit" && op !== "pickIdentity") {
+  } else if (op !== "checkDesktopUpdate" && op !== "init" && op !== "quit" && op !== "pickIdentity") {
     if (op === "save")
       keys = [
         "id",
