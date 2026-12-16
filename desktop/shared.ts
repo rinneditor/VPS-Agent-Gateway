@@ -86,7 +86,17 @@ export type Inventory = {
 };
 export type DeployPlan = { gateway: boolean; desktop: boolean; account: boolean; vpb: boolean };
 export type DeployPhase = keyof DeployPlan | "inspect" | "verify";
+export type DesktopUpdate = {
+  type: "desktopUpdate";
+  stage: "checking" | "available" | "downloading" | "verifying" | "installing" | "current" | "failed" | "cancelled";
+  current: string;
+  version: string;
+  size: number;
+  bytes: number;
+  message: string;
+};
 export type Notice =
+  | DesktopUpdate
   | { type: "deployProgress"; id: string; phase: DeployPhase }
   | { type: "vpbProgress"; phase: VpbPhase }
   | { type: "openDesktop"; id: string }
@@ -102,6 +112,8 @@ export type Notice =
 export const mainOps = [
   "discoverDesktop",
   "checkDesktopUpdate",
+  "downloadDesktopUpdate",
+  "cancelDesktopUpdate",
   "init",
   "save",
   "pickIdentity",

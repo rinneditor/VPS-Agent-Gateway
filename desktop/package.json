@@ -1,7 +1,7 @@
 {
   "name": "vag-desktop",
   "productName": "VAG Desktop",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "type": "module",
   "main": "dist/main.cjs",

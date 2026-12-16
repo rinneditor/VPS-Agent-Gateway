@@ -43,6 +43,7 @@ import {
 } from "../../shared";
 import type { ProfileSummary } from "vps-agent-gateway/protocol";
 import { GenerateKey, type KeyRequest } from "./GenerateKey";
+import { UpdateDialog } from "./UpdateDialog";
 import { NodeUpdates } from "./NodeUpdates";
 import { Initialize } from "./Initialize";
 import { WindowBar } from "./WindowBar";
@@ -713,16 +714,9 @@ function App() {
           生成 SSH 密钥对
         </button>
         <button className="add plain keyEntry" disabled={updatingApp} title="检查 VAG Desktop 的 GitHub 正式版"
-          onClick={async () => {
-            setUpdatingApp(true);
-            try {
-              await window.vag.call("checkDesktopUpdate");
-            } finally {
-              setUpdatingApp(false);
-            }
-          }}>
+          onClick={() => setUpdatingApp(true)}>
           <RefreshCw />
-          {updatingApp ? "正在检查或更新…" : "检查更新"}
+          检查更新
         </button>
         <div className="railFoot">
           <span>
@@ -756,7 +750,7 @@ function App() {
           </button>
         </main>
       ) : rdp?.embedded && !manage ? (
-        <DesktopPane key={node.id} view={view} covered={!!modal} back={() => setManage(true)} />
+        <DesktopPane key={node.id} view={view} covered={!!modal || updatingApp} back={() => setManage(true)} />
       ) : (
         <main className="dashboard" key={node.id}>
           <header className="pageTop">
@@ -1287,6 +1281,7 @@ function App() {
           </form>
         </div>
       )}
+      {updatingApp && <UpdateDialog close={() => setUpdatingApp(false)} />}
       {updatingNode && (
         <NodeUpdates install={() => {
           setInit({ id: updatesId, auto: false });

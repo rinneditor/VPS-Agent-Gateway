@@ -1378,3 +1378,27 @@ test("desktop updates confirm an exact package plan and reread installed version
     assert.throws(() => validate(false, op, { id: node.id, packages: ["other"] }));
   }
 });
+
+test("update download reports actual bytes before verification and removes cancelled partials", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vag-progress-"));
+  const asset = { size: 4, hash: createHash("sha256").update("test").digest("hex") };
+  try {
+    for (const op of ["downloadDesktopUpdate", "cancelDesktopUpdate"]) {
+      assert.deepEqual(validate(false, op, {}), {});
+      assert.throws(() => validate(true, op, {}));
+      assert.throws(() => validate(false, op, { url: "bad" }));
+    }
+    await assert.rejects(stageInstaller(dir, new Response("test"), asset, () => { throw Error("cancel"); }), /cancel/);
+    assert.deepEqual(readdirSync(dir), []);
+    const events: (number | string)[] = [];
+    const stream = new ReadableStream({ start(c) {
+      c.enqueue(new TextEncoder().encode("t"));
+      c.enqueue(new TextEncoder().encode("est"));
+      c.close();
+    } });
+    await stageInstaller(dir, new Response(stream), asset, p => events.push(p), () => events.push("verify"));
+    assert.deepEqual(events, [0.25, 1, "verify"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

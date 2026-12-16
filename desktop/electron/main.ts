@@ -31,7 +31,7 @@ import { inspectNode, deployNode, manageGateway, manageRemoteDesktop } from "./i
 import { generateKey } from "./keypair";
 import { verifyHost } from "./host-trust";
 import { setTrustRoot } from "./tunnel";
-import { sshBinding, isVpb, viaProxy, type VpbPhase, type Notice, type NodeConfig } from "../shared";
+import { sshBinding, isVpb, viaProxy, type VpbPhase, type Notice, type DesktopUpdate, type NodeConfig } from "../shared";
 
 // Keep Chromium compositing below the native RDP child HWND on Windows.
 if (process.platform === "win32") app.disableHardwareAcceleration();
@@ -189,6 +189,7 @@ async function stop(n: NodeEntry) {
 async function quit() {
   if (exiting) return;
   exiting = true;
+  updateJob?.abort();
   for (const request of imports) request.abort();
   await Promise.allSettled([...nodes.values()].map(stop));
   await Promise.allSettled([...cleanup]);
@@ -202,38 +203,66 @@ import { mkdtemp } from "node:fs/promises";
 import { spawn as startInstaller } from "node:child_process";
 import { once as waitForEvent } from "node:events";
 
-let checkingUpdate = false;
+let updateJob: AbortController | undefined;
+let startDownload: (() => void) | undefined;
 async function checkDesktopUpdate() {
-  if (checkingUpdate) return;
-  checkingUpdate = true;
+  if (updateJob) return;
+  const job = (updateJob = new AbortController());
   const current = app.getVersion();
-  let installing = false;
+  let phase: DesktopUpdate["stage"] = "checking";
+  const verifying = () => phase === "verifying";
+  let version = "", size = 0;
+  const report = (stage: DesktopUpdate["stage"], bytes = 0, message = "") => {
+    if (!exiting) send(main, { type: "desktopUpdate", stage, current, version, size, bytes, message });
+  };
   try {
+    report(phase);
     const response = await net.fetch(latestUrl, {
-      credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(15000),
+      credentials: "omit", cache: "no-store",
+      signal: AbortSignal.any([job.signal, AbortSignal.timeout(15000)]),
     });
     if (!response.ok) throw Error("Release unavailable");
     const asset = desktopRelease(current, await response.json());
+    job.signal.throwIfAborted();
+    if (!asset) return report("current");
+    version = asset.version;
+    size = asset.size;
+    phase = "available";
+    await new Promise<void>(resolve => {
+      startDownload = resolve;
+      job.signal.addEventListener("abort", () => resolve(), { once: true });
+      report("available");
+    });
+    startDownload = undefined;
+    job.signal.throwIfAborted();
     if (exiting) return;
-    if (!asset) {
-      await dialog.showMessageBox(main, { message: "暂无更新", detail: "VAG Desktop · v" + current });
-      return;
-    }
-    const choice = await dialog.showMessageBox(main, {
-      message: "发现新版 VAG Desktop · v" + asset.version,
-      detail: "当前版本 v" + current + "。将下载约 " + Math.ceil(asset.size / 1048576) +
-        " MB，校验通过后会断开会话、自动安装并重启应用。请先保存工作。",
-      buttons: ["立即更新", "稍后"], cancelId: 1, defaultId: 1,
-    });
-    if (choice.response !== 0 || exiting) return;
-    installing = true;
-    if (!app.isPackaged || imports.size) throw Error("Busy");
+    if (imports.size) return report("failed", 0, "请等待节点操作完成后重试。");
+    if (!app.isPackaged) return report("failed", 0, "开发环境不支持自动安装。");
+    phase = "downloading";
+    report(phase);
     const dir = await mkdtemp(join(app.getPath("temp"), "vag-update-"));
-    const download = await net.fetch(asset.url, { credentials: "omit", signal: AbortSignal.timeout(600000) });
-    const exe = await stageInstaller(dir, download, asset, ratio => {
-      if (exiting) throw Error("Closing");
-      main.setProgressBar(ratio);
+    const download = await net.fetch(asset.url, {
+      credentials: "omit", signal: AbortSignal.any([job.signal, AbortSignal.timeout(600000)]),
     });
+    let last = 0;
+    const exe = await stageInstaller(dir, download, asset, ratio => {
+      job.signal.throwIfAborted();
+      const now = Date.now();
+      if (ratio < 1 && now - last < 80) return;
+      last = now;
+      main.setProgressBar(ratio);
+      report("downloading", Math.round(size * ratio));
+    }, () => {
+      job.signal.throwIfAborted();
+      phase = "verifying";
+      report("verifying", size);
+    });
+    job.signal.throwIfAborted();
+    if (exiting || imports.size) throw Error("Busy");
+    phase = "installing";
+    report(phase, size);
+    // Paint the restart notice before the installer takes over the window.
+    await new Promise(resolve => setTimeout(resolve, 850));
     if (exiting || imports.size) throw Error("Busy");
     const child = startInstaller(exe, ["/S", "--updated", "--force-run"], {
       detached: true, stdio: "ignore", windowsHide: true,
@@ -242,19 +271,21 @@ async function checkDesktopUpdate() {
     child.unref();
     await quit();
   } catch {
-    if (!exiting) await dialog.showMessageBox(main, {
-      type: "warning",
-      message: installing ? "未能启动更新" : "无法检查更新",
-      detail: installing ? "请等待节点部署完成，并检查网络、磁盘空间和安装包完整性后重试。" :
-        "请检查 GitHub 连接，或稍后重试。仅支持提供 SHA-256 校验值的正式版。",
-    });
+    if (job.signal.aborted) report("cancelled");
+    else report("failed", 0, phase === "checking" ? "无法获取正式版信息，请检查 GitHub 连接。"
+      : phase === "downloading" ? "下载中断，请检查网络和磁盘空间。"
+      : verifying() ? "安装包校验未通过或文件不可用，已停止安装。"
+      : "无法启动安装，请结束节点操作后重试。");
   } finally {
-    checkingUpdate = false;
+    startDownload = undefined;
+    updateJob = undefined;
     if (!main.isDestroyed()) main.setProgressBar(-1);
   }
 }
 
 async function command(op: string, a: Record<string, unknown>) {
+  if (op === "downloadDesktopUpdate") return startDownload?.();
+  if (op === "cancelDesktopUpdate") return updateJob?.abort();
   if (op === "checkDesktopUpdate") return checkDesktopUpdate();
   if (op === "init") {
     notify();

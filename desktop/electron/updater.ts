@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -29,7 +30,7 @@ export function desktopRelease(current: string, release: Release) {
 }
 
 export async function stageInstaller(dir: string, response: Response,
-  asset: { size: number; hash: string }, progress: (ratio: number) => void) {
+  asset: { size: number; hash: string }, progress: (ratio: number) => void, verifying?: () => void) {
   if (response.status !== 200 || !response.body) throw Error("Download failed");
   const part = join(dir, "setup.part");
   const exe = join(dir, "setup.exe");
@@ -44,14 +45,18 @@ export async function stageInstaller(dir: string, response: Response,
         if (chunk.done) break;
         bytes += chunk.value.length;
         if (bytes > asset.size) throw Error("Oversized download");
-        hash.update(chunk.value);
+
         await file.writeFile(chunk.value);
         progress(bytes / asset.size);
       }
-      if (bytes !== asset.size || hash.digest("hex") !== asset.hash) throw Error("Checksum mismatch");
+
     } finally {
       await file.close();
     }
+    verifying?.();
+    if (bytes !== asset.size) throw Error("Incomplete download");
+    for await (const chunk of createReadStream(part)) hash.update(chunk);
+    if (hash.digest("hex") !== asset.hash) throw Error("Checksum mismatch");
     await rename(part, exe);
     return exe;
   } catch (error) {
