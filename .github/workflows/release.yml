@@ -40,7 +40,12 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force tests/fixtures | Out-Null
           openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=localhost" -keyout tests/fixtures/rdp-test-key.pem -out tests/fixtures/rdp-test-cert.pem
-      - run: npm --prefix desktop test
+      - name: Test desktop with a canonical Windows temp path
+        shell: pwsh
+        run: |
+          $env:VAG_TEST_TMP = node -p "require('node:fs').realpathSync.native(process.env.RUNNER_TEMP)"
+          if ($LASTEXITCODE) { throw 'Cannot resolve test directory' }
+          npm --prefix desktop test
       - name: Package Windows x64
         shell: pwsh
         run: |
