@@ -61,6 +61,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm --prefix desktop ci
+      - run: node desktop/node_modules/electron/install.js
       - run: npm --prefix desktop run typecheck
       - name: Package Windows x64
         shell: pwsh
