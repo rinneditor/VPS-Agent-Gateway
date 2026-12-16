@@ -1,7 +1,7 @@
 import type {
   BrowserClipboardResponse, BrowserInputRequest, BrowserStartRequest, BrowserStartResponse, BrowserStopRequest,
   BrowserStopResponse, BrowserStreamEvent,
-  BrowserTabRequest, CliId, CreateProfileRequest,
+  BrowserTabRequest, CliId, CodexApi, CreateProfileRequest,
   DeleteProfileResponse, ListProfilesResponse, ListRunsResponse, LoginCallbackRequest, LoginCallbackResponse,
   LoginStreamEvent, NodeInfoResponse, ProfileAuthStatus, ProfileLoginRequest, ProfileLogoutRequest, ProfileLogoutResponse, ProfileRecord,
   RunCancelResponse, RunChatRequest, RunStreamEvent, WorkspacesResponse,
@@ -67,6 +67,10 @@ export class VagClient {
 
   listProfiles(signal?: AbortSignal): Promise<ListProfilesResponse> {
     return this.#json("GET", "/v1/profiles", signal);
+  }
+
+  codexApi(action: "models" | "test" | "create", config: CodexApi, signal?: AbortSignal, profile?: string): Promise<{ models: string[] }> {
+    return this.#json("POST", "/v1/codex-api/" + action, signal, { ...config, profile });
   }
 
   createProfile(id: string, cli: CliId, signal?: AbortSignal): Promise<ProfileRecord> {

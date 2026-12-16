@@ -91,6 +91,13 @@ export function validate(login: boolean, op: unknown, raw: unknown) {
         check(Number.isSafeInteger(a.startedAt));
         keys.push("runId", "startedAt");
       }
+      if (op === "apiModels" || op === "apiTest" || op === "apiCreate") {
+        keys.push("baseUrl", "apiKey", "model");
+        check(typeof a.baseUrl === "string" && a.baseUrl.length <= 1024 &&
+          typeof a.apiKey === "string" && /^[!-~]{1,4096}$/.test(a.apiKey) &&
+          typeof a.model === "string" && a.model.length <= 200, "API_CONFIG");
+        if (op === "apiCreate") { validId(a.profile); keys.push("profile"); }
+      }
       if (op === "create") {
         validId(a.profile);
         check(CLI_IDS.some((c) => c === a.cli));

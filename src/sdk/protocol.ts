@@ -68,6 +68,7 @@ export interface NodeInfoResponse {
   guard: GuardPolicySummary;
 }
 
+export interface CodexApi { baseUrl: string; apiKey: string; model: string }
 export interface CreateProfileRequest { cli: CliId }
 export interface ProfileRecord {
   instanceId?: string;
@@ -76,6 +77,7 @@ export interface ProfileRecord {
   createdAt: number;
 }
 export interface ProfileSummary extends ProfileRecord {
+  apiModel?: string;
   busy: boolean;
   activeRunIds: string[];
   hasBrowserCache: boolean;

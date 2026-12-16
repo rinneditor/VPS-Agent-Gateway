@@ -545,6 +545,18 @@ async function boot() {
         else await login.act(op, a, (t) => clipboard.writeText(t));
         return { ok: true };
       }
+      if (op === "apiModels" || op === "apiTest" || op === "apiCreate") {
+        const monitor = nodes.get(String(a.id))?.monitor;
+        check(monitor && !initializing.has(String(a.id)), "DISCONNECTED");
+        check(monitor.view.info?.capabilities?.includes("codex-api"), "API_UPGRADE");
+        const gateway = monitor.gateway;
+        const action = op === "apiModels" ? "models" : op === "apiTest" ? "test" : "create";
+        const { models } = await gateway.request((client, signal) => client.codexApi(action, {
+          baseUrl: String(a.baseUrl), apiKey: String(a.apiKey), model: String(a.model),
+        }, signal, a.profile as string | undefined), action !== "models");
+        if (action === "create") await monitor.refresh();
+        return { ok: true, models };
+      }
       if (op === "generateKey") {
         const name = String(a.name);
         const job = generateKey(name);

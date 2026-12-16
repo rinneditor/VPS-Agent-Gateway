@@ -142,6 +142,7 @@ export const mainOps = [
   "copy",
   "setup",
   "diagnose",
+  "apiModels", "apiTest", "apiCreate",
   "create",
   "auth",
   "clear",
@@ -172,6 +173,7 @@ export interface Bridge {
     error?: string;
     id?: string;
     path?: string;
+    models?: string[];
     generated?: GeneratedKey;
     inventory?: Inventory;
     update?: ComponentUpdate;

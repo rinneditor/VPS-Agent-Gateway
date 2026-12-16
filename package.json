@@ -1,6 +1,6 @@
 {
   "name": "vps-agent-gateway",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Loopback HTTP and SSE gateway for isolated native agent CLIs",
   "type": "module",
   "license": "MIT",

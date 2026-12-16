@@ -1402,3 +1402,14 @@ test("update download reports actual bytes before verification and removes cance
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Codex API IPC is restricted to main window, selected node and validated fields", () => {
+  const args = { id: node.id, baseUrl: "http://127.0.0.1:49293/v1", apiKey: "fixture", model: "demo" };
+  for (const op of ["apiModels", "apiTest", "apiCreate"]) {
+    const input = op === "apiCreate" ? { ...args, profile: "api-test" } : args;
+    assert.deepEqual(validate(false, op, input), input);
+    assert.throws(() => validate(true, op, input));
+    assert.throws(() => validate(false, op, { ...input, apiKey: "bad\nkey" }));
+    assert.throws(() => validate(false, op, { ...input, extra: true }));
+  }
+});

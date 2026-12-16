@@ -1,4 +1,6 @@
 import { relative } from "node:path";
+import { readCodexApi } from "../security/profiles.js";
+import { probeApi } from "../security/codex-api.js";
 import type { Profile } from "../security/profiles.js";
 import { authStatus, commandFor, detect, emitDelta, emitUsage, loginViaPty,
   record, stdinPrompt, streamRun, string, withRunFiles } from "./common.js";
@@ -67,6 +69,11 @@ function tomlString(value: string): string {
 export function codexRunner(opts: RunnerOptions): CliRunner {
   const execute = opts.execute ?? spawnManaged;
   const getAuth = async (profile: Profile, signal?: AbortSignal) => {
+    const api = await readCodexApi(profile);
+    if (api) {
+      await probeApi(api, false, signal);
+      return authStatus("authenticated");
+    }
     try {
       const result = await capture(execute, commandFor(opts, profile, BIN, ["-c", FILE_CREDENTIALS, "login", "status"], signal));
       const text = result.stdout + "\n" + result.stderr;
@@ -87,7 +94,15 @@ export function codexRunner(opts: RunnerOptions): CliRunner {
       await withRunFiles(profile, async (put) => {
         const args = ["exec", ...(req.sessionId ? ["resume", "--all"] : []), "--json", "--skip-git-repo-check",
           "-c", FILE_CREDENTIALS, "-c", 'approval_policy="never"'];
-        if (req.model) args.push("-m", req.model);
+        const api = await readCodexApi(profile);
+        if (api) {
+          args.push("-c", 'model_provider="vag"', "-c", 'model_providers.vag.name="VAG API"',
+            "-c", "model_providers.vag.base_url=" + tomlString(api.baseUrl),
+            "-c", 'model_providers.vag.wire_api="responses"', "-c", 'model_providers.vag.env_key="VAG_CODEX_API_KEY"',
+            "-c", 'shell_environment_policy.exclude=["VAG_CODEX_API_KEY"]');
+        }
+        const model = req.model || api?.model;
+        if (model) args.push("-m", model);
         if (req.effort) args.push("-c", "model_reasoning_effort=" + tomlString(req.effort));
         const bridge = req.workspaceMode === "vps-workspace" ? undefined : req.mcpBridge;
         if (req.workspaceMode !== "vps-workspace") {
@@ -110,6 +125,7 @@ export function codexRunner(opts: RunnerOptions): CliRunner {
         if (req.sessionId) args.push(req.sessionId);
         args.push("-");
         const command = commandFor(opts, profile, BIN, args, ctx.signal);
+        if (api) command.env.VAG_CODEX_API_KEY = api.apiKey;
         if (bridge) command.env[BRIDGE_TOKEN_ENV] = bridge.token;
         await streamRun(execute, { ...command, cwd: ctx.cwd, input: stdinPrompt(req) }, ctx.sink, createCodexParser);
       });

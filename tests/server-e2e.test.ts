@@ -856,3 +856,54 @@ test("scoped viewer rejects old, unbound and competing clients and protects idle
   await assert.rejects(client.deleteIdleProfile("a", first.instanceId!), { status: 409 });
   await client.deleteIdleProfile("a", second.instanceId!);
 });
+
+test("Codex API profiles use the gateway for models and Responses and isolate the stored key", async t => {
+  const secret = "fixture-provider-key";
+  const requests: string[] = [];
+  const provider = createServer((req, res) => {
+    requests.push(req.url!);
+    if (req.headers.authorization !== "Bearer " + secret) { res.writeHead(401).end(); return; }
+    if (req.url === "/v1/models") {
+      res.end(JSON.stringify({ data: [{ id: "studio/model" }, { id: "studio/model" }, { id: secret }, { id: "bad\n" }] }));
+    } else if (req.url === "/v1/responses") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("event: response.completed\ndata: ");
+      setImmediate(() => res.end('{"type":"response.completed"}\n\n'));
+    } else { res.writeHead(302, { Location: "/v1/models" }).end(); }
+  });
+  await new Promise<void>(resolve => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.close(); });
+  const baseUrl = "http://127.0.0.1:" + (provider.address() as AddressInfo).port + "/v1";
+  const config = { baseUrl, apiKey: secret, model: "studio/model" };
+  const calls: Command[] = [];
+  const { client, gateway } = await gatewayFixture(t, {}, mockExecutor(command => {
+    if (command.args.includes("exec")) {
+      calls.push(command);
+      pushEvents(command, [{ type: "thread.started", thread_id: "api-run" }, { type: "turn.completed" }]);
+    }
+    return 0;
+  }));
+  assert.ok((await client.info()).capabilities?.includes("codex-api"));
+  assert.deepEqual(await client.codexApi("models", config), { models: ["studio/model"] });
+  await client.codexApi("test", config);
+  assert.deepEqual(requests, ["/v1/models", "/v1/responses"]);
+  await assert.rejects(client.codexApi("models", { ...config, apiKey: "wrong" }), { code: "API_DENIED" });
+  for (const address of ["http://example.com/v1", "https://u:p@example.com", baseUrl + "/chat/completions"])
+    await assert.rejects(client.codexApi("models", { ...config, baseUrl: address }), { code: "API_CONFIG" });
+  await assert.rejects(client.codexApi("models", { ...config, baseUrl: baseUrl + "/redirect" }), { code: "API_MODELS" });
+  await client.codexApi("create", config, undefined, "api-slot");
+  await assert.rejects(client.codexApi("create", config, undefined, "api-slot"), { code: "API_EXISTS" });
+  const list = await client.listProfiles();
+  assert.equal(list.profiles[0]?.apiModel, config.model);
+  assert.ok(!JSON.stringify(list).includes(secret));
+  assert.equal((await client.authStatus("api-slot")).status, "authenticated");
+  await collect(client.run({ profileId: "api-slot", message: "hello" }));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.env.VAG_CODEX_API_KEY, secret);
+  assert.ok(calls[0]!.args.includes(config.model));
+  assert.ok(!calls[0]!.args.join(" ").includes(secret));
+  const profile = await gateway.profiles.get("api-slot");
+  await client.logout("api-slot");
+  await assert.rejects(readFile(join(profile.home, ".codex", "vag-api.json")), { code: "ENOENT" });
+  assert.equal((await client.listProfiles()).profiles[0]?.apiModel, undefined);
+});

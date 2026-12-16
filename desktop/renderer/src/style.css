@@ -1432,3 +1432,13 @@ dialog.appUpdate:not([open]) { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .updateMeter > div { transition: none; }
 }
+
+.apiModel {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.apiModel input { flex: 1; min-width: 0; }
+.apiModel small { line-height: 1.45; }
+.modal:has(.apiModel) { gap: 12px; }
+.modal:has(.apiModel) .two { margin: 0; }

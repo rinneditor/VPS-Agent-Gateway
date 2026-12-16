@@ -43,6 +43,7 @@ import {
 } from "../../shared";
 import type { ProfileSummary } from "vps-agent-gateway/protocol";
 import { GenerateKey, type KeyRequest } from "./GenerateKey";
+import { ProfileFields } from "./ProfileFields";
 import { UpdateDialog } from "./UpdateDialog";
 import { NodeUpdates } from "./NodeUpdates";
 import { Initialize } from "./Initialize";
@@ -69,6 +70,14 @@ const errors: Record<string, string> = {
   DEPLOY_PLATFORM: "需要 Ubuntu 22.04、24.04 或 26.04 x64、systemd 和支持免密 sudo 的普通用户。",
   DEPLOY_CHECK: "无法检查 VPS，请确认 SSH、Python 3、ss 和 systemd 可用。",
   DEPLOY_CONFLICT: "服务状态已变更或存在残留配置，已停止部署。",
+  API_CONFIG: "请检查 Base URL、密钥和模型 ID。非回环地址需要 HTTPS。",
+  API_EXISTS: "该槽位已存在，请使用新的槽位 ID。",
+  API_UPGRADE: "请先更新 VAG 服务端。",
+  API_DENIED: "密钥无效或没有访问权限。",
+  API_LIMIT: "服务商限流或额度不足。",
+  API_MODELS: "无法获取模型列表，请检查地址或手动填写模型。",
+  API_RESPONSES: "未收到完整的 Responses 流，请检查模型、地址与服务兼容性。",
+  API_CONFIGURED: "该槽位已配置 API，无需网页登录。",
   GATEWAY_MISSING: "网关未安装或未运行，请先检查节点初始化状态。",
   GATEWAY_BUSY: "有任务或授权会话正在运行，请结束后再更新。",
   GATEWAY_RESTORED: "新版验证失败，已恢复并验证旧版。",
@@ -598,30 +607,15 @@ function App() {
           <p>
             {node.name} · {node.sshAlias}
           </p>
-          <label>
-            CLI
-            <select name="cli">
-              {info?.runners.map((r) => (
-                <option key={r.cli} value={r.cli} disabled={!r.available}>
-                  {names[r.cli]}
-                  {!r.available ? " · 未安装" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            槽位 ID
-            <input
-              required
-              name="profile"
-              pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}"
-              placeholder="例如 personal"
-            />
-          </label>
-          <small>每个槽位拥有独立的凭据目录、会话和浏览器缓存。</small>
+          <ProfileFields id={node.id} info={info!} errors={errors} names={names} />
         </>
       ),
-      submit: (f) => call("create", Object.fromEntries(f)),
+      submit: (f) => {
+        if (f.has("pending")) return Promise.resolve(false);
+        if (!f.has("apiKey")) return call("create", Object.fromEntries(f));
+        return call("apiCreate", { profile: f.get("profile"), baseUrl: String(f.get("baseUrl")).trim(),
+          apiKey: String(f.get("apiKey")).trim(), model: String(f.get("model")).trim() });
+      },
     });
   }
   function confirmChange(op: "clear" | "logout" | "delete", p: ProfileSummary) {
@@ -1056,7 +1050,7 @@ function App() {
                             </b>
                             <small>
                               {busy ? "使用中 · " : ""}
-                              {p.hasBrowserCache ? "有浏览器缓存" : "无浏览器缓存"}
+                              {p.apiModel ? "API · " + p.apiModel : p.hasBrowserCache ? "有浏览器缓存" : "无浏览器缓存"}
                             </small>
                           </div>
                           <div className="grow">
@@ -1069,9 +1063,9 @@ function App() {
                           <button disabled={!online || busy} onClick={() => call("auth", { key: k })}>
                             核验
                           </button>
-                          <button disabled={!online || busy} onClick={() => call("remote", { key: k })}>
+                          {!p.apiModel && <button disabled={!online || busy} onClick={() => call("remote", { key: k })}>
                             授权盒登录
-                          </button>
+                          </button>}
                           <div className="relative">
                             <button
                               title="更多操作"
@@ -1086,7 +1080,7 @@ function App() {
                             </button>
                             {menu === k && (
                               <div className="popover">
-                                <button onClick={() => call("proxy", { key: k })}>本机隔离登录</button>
+                                {!p.apiModel && <button onClick={() => call("proxy", { key: k })}>本机隔离登录</button>}
                                 <button onClick={() => confirmChange("clear", p)}>清理浏览器缓存</button>
                                 <button onClick={() => confirmChange("logout", p)}>
                                   <LogOut />
@@ -1235,8 +1229,8 @@ function App() {
                     </p>
                   ) : (
                     <>
-                      {profiles?.length ? (
-                        profiles.map((p) => (
+                      {profiles?.some(p => !p.apiModel) ? (
+                        profiles.filter(p => !p.apiModel).map((p) => (
                           <button
                             className="boxChoice"
                             type="button"
@@ -1257,7 +1251,7 @@ function App() {
                           </button>
                         ))
                       ) : (
-                        <p>此节点还没有账号槽位。创建后可从槽位列表打开授权盒。</p>
+                        <p>没有需要网页登录的槽位。API 槽位无需打开授权盒。</p>
                       )}
                       <button type="button" onClick={create}>
                         <Plus />

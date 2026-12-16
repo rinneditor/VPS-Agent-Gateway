@@ -13,7 +13,7 @@
 下载 Windows x64 安装器和同名的 `.sha256` 校验文件，放在同一目录。升级前请从托盘退出旧版。安装器尚未签名，请在下载目录打开 PowerShell，校验通过后再运行安装器。
 
 ```powershell
-$setup = Get-Item '.\VAG-Desktop-Setup-1.0.3.exe'
+$setup = Get-Item '.\VAG-Desktop-Setup-1.1.0.exe'
 $expected = (Get-Content -LiteralPath ($setup.FullName + '.sha256') -Raw).Trim().Split(' ')[0]
 if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash -ne $expected) {
     throw '安装器校验失败'
@@ -106,7 +106,7 @@ npm run package
 
 如需本地调试，在上面的构建流程中把最后一行换成 `npm run build` 和 `npm start`。首次启动或打包前如缺少 Electron 二进制，执行 `node node_modules/electron/install.js`。
 
-Windows x64 使用系统 .NET Framework 编译器构建原生宿主。首次构建会从官方 GitHub 发行页获取固定版本的 sing-box，验证压缩包与核心文件摘要。离线构建可以事先准备 `desktop/node_modules/.cache/vag-core/sing-box-1.14.9-windows-amd64.zip`。`npm run package` 在仓库根目录的 `release/` 生成 NSIS 安装器、blockmap、SHA-256 和 `win-unpacked/`。普通安装运行 `VAG Desktop Setup 1.0.3.exe`，免安装使用 `win-unpacked/VAG Desktop.exe` 并保留同目录文件。升级前从托盘退出旧版本。节点和用户确认过的指纹存在当前用户的私有配置目录，Windows 默认位置为 `%USERPROFILE%\.vag-desktop\private\nodes.json`。不会把本机配置和密钥打进分发包。应用未单独做代码签名。当前便携包构建和图形验收目标为 Windows x64。
+Windows x64 使用系统 .NET Framework 编译器构建原生宿主。首次构建会从官方 GitHub 发行页获取固定版本的 sing-box，验证压缩包与核心文件摘要。离线构建可以事先准备 `desktop/node_modules/.cache/vag-core/sing-box-1.14.9-windows-amd64.zip`。`npm run package` 在仓库根目录的 `release/` 生成 NSIS 安装器、blockmap、SHA-256 和 `win-unpacked/`。普通安装运行 `VAG Desktop Setup 1.1.0.exe`，免安装使用 `win-unpacked/VAG Desktop.exe` 并保留同目录文件。升级前从托盘退出旧版本。节点和用户确认过的指纹存在当前用户的私有配置目录，Windows 默认位置为 `%USERPROFILE%\.vag-desktop\private\nodes.json`。不会把本机配置和密钥打进分发包。应用未单独做代码签名。当前便携包构建和图形验收目标为 Windows x64。
 
 ## 发布 Windows 客户端
 
@@ -115,8 +115,18 @@ Windows x64 使用系统 .NET Framework 编译器构建原生宿主。首次构�
 发布前确认 main 已推送，使用下一个正式版本号打标签，例如：
 
 ```sh
-git tag v1.0.4
-git push origin v1.0.4
+git tag v1.1.1
+git push origin v1.1.1
 ```
 
 工作流从标签读取客户端版本，仅在构建环境中更新版本号。测试、打包及附件校验通过后发布安装器和 SHA-256 文件。服务端版本独立维护。请将个人开发笔记保存在 docs/private/，提交前检查暂存区。
+
+## Codex API 槽位
+
+Desktop 和网关均升级到 v1.1.0 后，在「新建槽位」选择 Codex。保留 ChatGPT 网页登录，另可选择 OpenAI API Key、Cockpit Tools 或自定义 Responses API。旧节点先断开，再通过「节点更新」升级 VAG 服务端。
+
+- Cockpit Tools 默认地址为 `http://127.0.0.1:49293/v1`，按所选 VPS 解析。服务应运行在同一网络命名空间内。跨主机请使用 HTTPS。
+- 填入 Base URL 和密钥，点击「获取模型」并选择模型，或手动填写模型 ID。不要把完整的 `/chat/completions` 路径作为 Base URL。
+- 模型列表、可选的连接测试和推理均由 VPS 发起。测试会向所选模型发送简短请求，可能计费。创建槽位不会自动发送推理请求。
+- 密钥以明文存入远端槽位的 `.codex/vag-api.json`，文件权限为 0600。请信任节点管理员和运行该槽位的系统账号。Desktop 不将密钥写入节点配置。登出清除密钥，删除槽位也会删除会话。
+- 运行时默认使用槽位选定模型，调用方明确指定模型时以请求为准。「核验」只请求模型列表，服务商不提供此接口时可用创建页的「测试连接」验证 Responses 流。

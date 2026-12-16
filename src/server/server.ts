@@ -9,7 +9,8 @@ import { assertLoopbackHost, AuthGuard, bodyTooLarge, DEFAULT_GUARD, GatewayErro
   ProfileConcurrencyGuard, readJsonBody, redactSecrets, validateTimezone } from "../security/guard.js";
 import { loginNotActive } from "../security/oauth.js";
 import type { LoginCallbackHandler } from "../security/oauth.js";
-import { ProfileStore, profileKey, validateProfileId } from "../security/profiles.js";
+import { parseApi, probeApi } from "../security/codex-api.js";
+import { readCodexApi, ProfileStore, profileKey, validateProfileId } from "../security/profiles.js";
 import { CLI_IDS, PROTOCOL_VERSION } from "../sdk/protocol.js";
 import type { ActiveRunInfo, BrowserClipboardResponse, BrowserStopResponse, BrowserStreamEvent, DeleteProfileResponse, DesktopStatus,
   ErrorResponse, GuardPolicySummary, ListProfilesResponse, ListRunsResponse, LoginCallbackResponse, LoginStreamEvent,
@@ -199,6 +200,8 @@ export async function startGateway(options: GatewayOptions) {
                        disconnect: AbortController, session?: string): Promise<void> {
     await withProfile(id, disconnect.signal, async (jobSignal) => {
       const profile = await profiles.get(id);
+      if (profile.cli === "codex" && await readCodexApi(profile))
+        throw new GatewayError(409, "API_CONFIGURED", "Log out of the API profile first.");
       const mode = input.mode ?? "remote-browser";
       const proxy = mode === "client-proxy";
       const signal = AbortSignal.any([jobSignal, proxy ? AbortSignal.timeout(PROXY_LOGIN_TIMEOUT_MS)
@@ -353,8 +356,22 @@ export async function startGateway(options: GatewayOptions) {
       if (method === "GET" && route === "/v1/info") {
         const [ids, info, desktop] = await Promise.all([profiles.list(), runnerInfo(), probeDesktop(disconnect.signal)]);
         json(res, 200, { protocolVersion: PROTOCOL_VERSION, gatewayVersion: GATEWAY_VERSION, timezone, buildId,
-          capabilities: ["idle-delete", "browser-session", "strict-auth"],
+          capabilities: ["idle-delete", "browser-session", "strict-auth", "codex-api"],
           runners: info, profiles: ids, browser: browser.status(), desktop, guard: policy } satisfies NodeInfoResponse);
+        return;
+      }
+      if (method === "POST" && route === "/v1/codex-api/create") {
+        const api = parseApi(body);
+        const id = (body as { profile?: unknown }).profile;
+        if (typeof id !== "string") throw invalidRequest("Missing profile.");
+        validateProfileId(id);
+        await mutate(id, async key => { requireIdle(key); await profiles.create(id, "codex", api); });
+        json(res, 201, { models: [] });
+        return;
+      }
+      if (method === "POST" && (route === "/v1/codex-api/models" || route === "/v1/codex-api/test")) {
+        const test = route.endsWith("/test");
+        json(res, 200, await probeApi(parseApi(body, test), test, disconnect.signal));
         return;
       }
       if (method === "GET" && route === "/v1/workspaces") {

@@ -35,10 +35,10 @@ Install [VAG Desktop for Windows x64](https://github.com/rinneditor/VPS-Agent-Ga
 <details>
 <summary>Verify the Windows installer with PowerShell</summary>
 
-The installer is unsigned. Download the installer and its matching `.sha256` file from the same release. For v1.0.3, run these commands in the download folder before opening the installer.
+The installer is unsigned. Download the installer and its matching `.sha256` file from the same release. For v1.1.0, run these commands in the download folder before opening the installer.
 
 ```powershell
-$setup = Get-Item '.\VAG-Desktop-Setup-1.0.3.exe'
+$setup = Get-Item '.\VAG-Desktop-Setup-1.1.0.exe'
 $expected = (Get-Content -LiteralPath ($setup.FullName + '.sha256') -Raw).Trim().Split(' ')[0]
 if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash -ne $expected) {
     throw 'SHA-256 mismatch'

@@ -4,7 +4,8 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { GatewayError } from "./guard.js";
 import { CLI_IDS } from "../sdk/protocol.js";
-import type { CliId, ProfileRecord } from "../sdk/protocol.js";
+import { parseApi } from "./codex-api.js";
+import type { CliId, CodexApi, ProfileRecord } from "../sdk/protocol.js";
 
 const PROFILE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const RESERVED_ID = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
@@ -73,7 +74,8 @@ function profilePaths(root: string) {
 }
 
 const homeDirs = [".config", ".local", join(".local", "share"), ".cache", ".claude", ".codex", ".gemini"];
-const credentialFiles = [".claude.json", join(".claude", ".credentials.json"), join(".claude", "settings.json"),
+const apiFile = join(".codex", "vag-api.json");
+const credentialFiles = [apiFile, ".claude.json", join(".claude", ".credentials.json"), join(".claude", "settings.json"),
   join(".codex", "auth.json"), join(".codex", "config.toml")];
 const antigravityCredential = /^(?:antigravity[-_])?oauth[-_](?:tokens?|creds|credentials)(?:\.(?:json|bak|backup|old|tmp))*$/i;
 
@@ -107,13 +109,14 @@ export class ProfileStore {
     return new ProfileStore(home, profiles, workspaces);
   }
 
-  async create(id: string, cli: CliId): Promise<ProfileRecord> {
+  async create(id: string, cli: CliId, api?: CodexApi): Promise<ProfileRecord> {
     const root = join(this.profilesRoot, validateProfileId(id));
     await checkedPath(this.home, this.profilesRoot, "dir");
     try {
       await mkdir(root, { mode: 0o700 });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (api) throw new GatewayError(409, "API_EXISTS", "Choose an unused profile ID.");
       const existing = await this.#record(id);
       if (existing.cli !== cli) {
         throw new GatewayError(409, "PROFILE_CLI_CONFLICT", "This profile already uses a different CLI.");
@@ -129,6 +132,10 @@ export class ProfileStore {
         await privateDirectory(root, dir);
       }
       for (const dir of homeDirs) await privateDirectory(paths.home, join(paths.home, dir));
+      if (api) {
+        if (cli !== "codex") throw new GatewayError(400, "API_CONFIG", "Expected Codex.");
+        await writeFile(join(paths.home, apiFile), JSON.stringify(parseApi(api)), { mode: 0o600, flag: "wx" });
+      }
       const record = { id, cli, createdAt: Date.now(), instanceId: randomUUID() };
       await writeFile(join(root, "meta.json"), JSON.stringify(record) + "\n", { mode: 0o600, flag: "wx" });
       return record;
@@ -208,13 +215,14 @@ export class ProfileStore {
     return (await this.#records()).map(profile => profile.id);
   }
 
-  async listWithBrowserCache(): Promise<(ProfileRecord & { hasBrowserCache: boolean })[]> {
+  async listWithBrowserCache(): Promise<(ProfileRecord & { hasBrowserCache: boolean; apiModel?: string })[]> {
     const records = await this.#records();
     return Promise.all(records.map(async record => {
       const { root, chrome } = profilePaths(join(this.profilesRoot, record.id));
       try {
         const path = await checkedPath(root, chrome, "dir");
-        return { ...record, hasBrowserCache: (await readdir(path)).length > 0 };
+        const api = record.cli === "codex" ? await readCodexApi({ home: join(root, "home") }) : undefined;
+        return { ...record, ...(api ? { apiModel: api.model } : {}), hasBrowserCache: (await readdir(path)).length > 0 };
       } catch (error) {
         if (!missingOrUnsafe(error)) throw error;
         return { ...record, hasBrowserCache: false };
@@ -268,7 +276,7 @@ export class ProfileStore {
     const { root, home } = profilePaths(join(this.profilesRoot, id));
     await checkedPath(root, home, "dir");
     let candidates = cli === "claude-code" ? [join(home, ".claude", ".credentials.json"), join(home, ".claude.json")]
-      : cli === "codex" ? [join(home, ".codex", "auth.json")] : [];
+      : cli === "codex" ? [join(home, ".codex", "auth.json"), join(home, apiFile)] : [];
     if (cli === "antigravity") {
       const dir = join(home, ".gemini", "antigravity-cli");
       try {
@@ -307,5 +315,15 @@ export class ProfileStore {
     return (await readdir(this.workspacesRoot, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
       .map((entry) => entry.name).sort();
+  }
+}
+
+export async function readCodexApi(profile: Pick<Profile, "home">): Promise<CodexApi | undefined> {
+  try {
+    const path = await checkedPath(profile.home, join(profile.home, apiFile), "file");
+    return parseApi(JSON.parse(await readFile(path, "utf8")));
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw new GatewayError(409, "API_CONFIG", "Invalid API profile.");
   }
 }
