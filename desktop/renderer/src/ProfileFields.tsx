@@ -42,11 +42,10 @@ export function ProfileFields({ id, info, errors, names }: {
     {cli === "codex" && <label>认证方式<select value={mode} disabled={busy} onChange={e => {
       const value = e.target.value;
       reset(); setMode(value);
-      setUrl(value === "openai" ? "https://api.openai.com/v1" : value === "cockpit" ? "http://127.0.0.1:49293/v1" : "");
+      setUrl(value === "openai" ? "https://api.openai.com/v1" : "");
     }}>
       <option value="login">ChatGPT 网页登录</option>
       <option value="openai" disabled={!enabled}>OpenAI API Key</option>
-      <option value="cockpit" disabled={!enabled}>Cockpit Tools</option>
       <option value="custom" disabled={!enabled}>自定义 API</option>
     </select></label>}
     {cli === "codex" && !enabled && <small>请先通过「节点更新」升级 VAG 服务端以启用 API。</small>}
