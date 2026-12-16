@@ -160,16 +160,184 @@ def apply(step, state):
     return "DEPLOY_CONFLICT"
 
 
+def api(path, optional=False):
+    import http.client
+    token = next(line.split("=", 1)[1] for line in (VAG / "env").read_text().splitlines()
+                 if line.startswith("VAG_TOKEN="))
+    conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=8)
+    try:
+        conn.request("GET", "/v1/" + path, headers={"Authorization": "Bearer " + token})
+        response = conn.getresponse()
+        if optional and response.status == 404:
+            return None
+        if response.status != 200:
+            raise ValueError()
+        return json.loads(response.read(4194304))
+    finally:
+        conn.close()
+
+
+def gateway_version():
+    import re
+    version = api("info")["gatewayVersion"]
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}", version):
+        raise ValueError()
+    return version
+
+
+def idle_gateway():
+    info = api("info")
+    if info["browser"]["status"] != "stopped":
+        return False
+    profiles = api("profiles", optional=True)
+    runs = api("runs", optional=True)
+    if profiles is None or runs is None:
+        # Legacy servers have no list endpoints. Require an idle service process.
+        pid = unit("vag.service", "MainPID", True)
+        if not pid.isdigit() or int(pid) < 2:
+            return False
+        tasks = list(Path("/proc", pid, "task").glob("*/children"))
+        return bool(tasks) and not any(p.read_text().strip() for p in tasks)
+    return not runs["runs"] and not any(p["busy"] or p["activeRunIds"] for p in profiles["profiles"])
+
+
+def restart_and_verify(version, full):
+    if run("systemctl", "--user", "restart", "vag.service").returncode:
+        return False
+    for _ in range(12):
+        try:
+            if gateway_version() == version and (not full or (
+                    isinstance(api("profiles")["profiles"], list) and isinstance(api("runs")["runs"], list))):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def upgrade_gateway(expected, target):
+    if gateway_state() != "ready" or gateway_version() != expected:
+        return "DEPLOY_CONFLICT"
+    if tuple(map(int, expected.split("."))) >= tuple(map(int, target.split("."))):
+        return "DEPLOY_CONFLICT"
+    if not idle_gateway():
+        return "GATEWAY_BUSY"
+    with tempfile.TemporaryDirectory(dir=CLI.parent, prefix=".upgrade-") as folder:
+        stage(Path(folder))
+        new = Path(folder) / "dist/vag.mjs"
+        if run("/usr/bin/node", "--check", str(new)).returncode:
+            return "DEPLOY_GATEWAY"
+        new.chmod(0o755)
+        if not idle_gateway() or gateway_version() != expected:
+            return "GATEWAY_BUSY"
+        backup = CLI.with_name("vag.mjs.previous")
+        previous = Path(folder) / "previous"
+        shutil.copy2(CLI, previous)
+        os.replace(previous, backup)
+        os.replace(new, CLI)
+        try:
+            if restart_and_verify(target, True):
+                return "OK"
+        except Exception:
+            pass
+        try:
+            shutil.copy2(backup, previous)
+            os.replace(previous, CLI)
+            if restart_and_verify(expected, False):
+                return "GATEWAY_RESTORED"
+        except Exception:
+            pass
+        return "GATEWAY_RECOVERY"
+
+
+
+DESKTOP_COMPONENTS = ("xrdp", "xorgxrdp", "xfce4-session", "xfwm4", "xfce4-panel",
+                      "xfdesktop4", "xfce4-settings", "xfce4-terminal", "thunar")
+
+
+def desktop_versions():
+    import re
+    result = run("apt-cache", "policy", *DESKTOP_COMPONENTS)
+    if result.returncode:
+        raise ValueError()
+    packages = {}
+    for section in re.split(r"(?m)^(?=\S)", result.stdout.decode()):
+        name = section.partition(":")[0]
+        if name not in DESKTOP_COMPONENTS:
+            continue
+        match = re.search(r"Installed: (\S+)\s+Candidate: (\S+)", section)
+        if not match or match[1] == "(none)":
+            continue
+        old, new = match.groups()
+        if not all(re.fullmatch(r"[0-9A-Za-z.+:~-]{1,96}", v) for v in (old, new)):
+            raise ValueError()
+        if old != new and run("dpkg", "--compare-versions", new, "gt", old).returncode:
+            new = old
+        packages[name] = [old, new]
+    return packages
+
+
+def desktop_update(expected=None):
+    os.environ["LC_ALL"] = "C"
+    state = desktop_state(gateway_state())
+    if state == "missing":
+        return "DESKTOP_MISSING"
+    if state != "ready":
+        return "DEPLOY_DESKTOP"
+    packages = desktop_versions()
+    if not all(k in packages for k in ("xrdp", "xorgxrdp", "xfce4-session")):
+        return "DEPLOY_DESKTOP"
+    digest = hashlib.sha256(json.dumps(packages, sort_keys=True).encode()).hexdigest()
+    changes = [name + "=" + new for name, (old, new) in packages.items() if old != new]
+    if expected is None:
+        return json.dumps(dict(packages=packages, digest=digest))
+    if digest != expected or not changes:
+        return "DEPLOY_CONFLICT"
+    connections = run("ss", "-Htn", "state", "established", "sport = :3389")
+    if connections.returncode or connections.stdout.strip():
+        return "RDP_BUSY"
+    if run("sudo", "-n", "true").returncode:
+        return "DESKTOP_SUDO"
+    args = ["--only-upgrade", "--no-remove", "--no-install-recommends", "-y",
+            "-o", "Dpkg::Options::=--force-confold", "install", *changes]
+    preview = run("apt-get", "-s", *args)
+    allowed = {c.split("=")[0] for c in changes}
+    planned = {line.split()[1].split(":")[0] for line in preview.stdout.decode().splitlines()
+               if line.startswith("Inst ")}
+    if preview.returncode or planned != allowed:
+        return "DESKTOP_PLAN"
+    if not install("sudo", "-n", "/usr/bin/env", "DEBIAN_FRONTEND=noninteractive",
+                   "/usr/bin/apt-get", *args):
+        return "DESKTOP_APT"
+    after = desktop_versions()
+    if any(after.get(k, [None])[0] != packages[k][1] for k in allowed):
+        return "DESKTOP_APT"
+    if desktop_state("ready") != "ready":
+        return "DEPLOY_DESKTOP"
+    return "OK"
+
+
+
 def main(step):
     os.umask(0o077)
     os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", DEBIAN_FRONTEND="noninteractive")
     if step == "inspect":
         return json.dumps(inspect())
-    if step not in ("gateway", "desktop", "account"):
+    if step == "desktopVersions":
+        return desktop_update()
+    if step == "version":
+        if gateway_state() != "ready":
+            return "GATEWAY_MISSING"
+        return gateway_version()
+    if step not in ("gateway", "desktop", "account", "upgrade", "desktopUpgrade"):
         return "DEPLOY_CONFLICT"
     fd = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if step == "desktopUpgrade":
+            return desktop_update("DESKTOP_DIGEST")
+        if step == "upgrade":
+            return upgrade_gateway("EXPECTED_VERSION", "TARGET_VERSION")
         return apply(step, inspect())
     except BlockingIOError:
         return "DEPLOY_BUSY"

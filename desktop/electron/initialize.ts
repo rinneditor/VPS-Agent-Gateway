@@ -6,11 +6,15 @@ import { ssh, options, sshError, forward, Gateway } from "./tunnel";
 import { bindVpb, importVpb, poolFor } from "./vpb";
 import { probeRoute } from "./route";
 import script from "./initialize.py";
+import { newer, stable } from "./vpb-release";
 import account from "./desktop-account.py";
 
 declare const __VAG_PAYLOAD__: string;
-type Step = "inspect" | "gateway" | "desktop" | "account";
+declare const __GATEWAY_VERSION__: string;
+type Step = "desktopVersions" | "desktopUpgrade" | "version" | "upgrade" | "inspect" | "gateway" | "desktop" | "account";
 const errors = [
+  "DESKTOP_MISSING", "DESKTOP_PLAN", "DESKTOP_APT", "DESKTOP_SUDO", "RDP_BUSY",
+  "GATEWAY_MISSING", "GATEWAY_BUSY", "GATEWAY_RESTORED", "GATEWAY_RECOVERY",
   "DEPLOY_CHECK",
   "DEPLOY_BUSY",
   "DEPLOY_PLATFORM",
@@ -22,10 +26,15 @@ const errors = [
   "RDP_ACCOUNT",
   "DEPLOY_FAILED",
 ];
-export function setupScript(step: Step) {
+export function setupScript(step: Step, expected = "") {
+  if (step === "upgrade") check(stable.test("v" + expected) && stable.test("v" + __GATEWAY_VERSION__), "DEPLOY_CONFLICT");
+  if (step === "desktopUpgrade") check(/^[a-f0-9]{64}$/.test(expected), "DEPLOY_CONFLICT");
   return script
+    .replace("DESKTOP_DIGEST", step === "desktopUpgrade" ? expected : "")
     .replace("ACCOUNT_SOURCE", Buffer.from(account).toString("base64"))
-    .replace("SERVER_PAYLOAD", step === "gateway" ? __VAG_PAYLOAD__ : "");
+    .replace("EXPECTED_VERSION", expected)
+    .replace("TARGET_VERSION", __GATEWAY_VERSION__)
+    .replace("SERVER_PAYLOAD", step === "gateway" || step === "upgrade" ? __VAG_PAYLOAD__ : "");
 }
 export function inventory(raw: string): Inventory {
   try {
@@ -41,7 +50,7 @@ export function inventory(raw: string): Inventory {
     throw new Fault("DEPLOY_CHECK");
   }
 }
-async function remote(node: NodeConfig, signal: AbortSignal, step: Step) {
+async function remote(node: NodeConfig, signal: AbortSignal, step: Step, expected = "") {
   signal.throwIfAborted();
   const lease = await poolFor(node, "gateway")?.acquire(signal);
   try {
@@ -54,7 +63,7 @@ async function remote(node: NodeConfig, signal: AbortSignal, step: Step) {
           signal: lease ? AbortSignal.any([signal, lease.dead]) : signal,
           env,
           windowsHide: true,
-          timeout: step === "inspect" ? 55000 : 1800000,
+          timeout: step === "desktopVersions" || step === "version" || step === "inspect" ? 55000 : 1800000,
           maxBuffer: 16384,
         },
         (err, out, stderr) => {
@@ -71,7 +80,7 @@ async function remote(node: NodeConfig, signal: AbortSignal, step: Step) {
           resolve(result);
         },
       );
-      child.stdin?.on("error", () => {}).end(setupScript(step));
+      child.stdin?.on("error", () => {}).end(setupScript(step, expected));
     });
   } finally {
     await lease?.release();
@@ -116,7 +125,11 @@ export async function deployNode(
   signal: AbortSignal,
   plan: DeployPlan,
   progress: (phase: DeployPhase) => void,
-  api = { inspectNode, remote, verify, accelerate },
+  api = {
+    inspectNode, verify, accelerate,
+    remote: (node: NodeConfig, signal: AbortSignal, step: "gateway" | "desktop" | "account") =>
+      remote(node, signal, step),
+  },
 ) {
   progress("inspect");
   const state = await api.inspectNode(node, signal);
@@ -140,4 +153,50 @@ export async function deployNode(
   for (const k of ["gateway", "desktop", "account", "vpb"] as const)
     if (plan[k]) check(final[k] === "ready", "DEPLOY_FAILED");
   return final;
+}
+
+export async function manageGateway(
+  node: NodeConfig,
+  signal: AbortSignal,
+  confirm?: (from: string, to: string) => Promise<boolean>,
+  execute = remote,
+) {
+  const installed = await execute(node, signal, "version");
+  const current = "v" + installed, latest = "v" + __GATEWAY_VERSION__;
+  check(stable.test(current) && stable.test(latest), "DEPLOY_CHECK");
+  const canUpgrade = newer(latest, current);
+  if (!confirm) return { current, latest, kind: "stable" as const, canUpgrade };
+  check(canUpgrade, "DEPLOY_CONFLICT");
+  check(await confirm(current, latest), "DECLINED");
+  signal.throwIfAborted();
+  check((await execute(node, signal, "upgrade", installed)) === "OK", "DEPLOY_GATEWAY");
+  return { current: latest, latest, kind: "stable" as const, canUpgrade: false };
+}
+
+export async function manageRemoteDesktop(
+  node: NodeConfig, signal: AbortSignal,
+  confirm?: (changes: string[]) => Promise<boolean>, execute = remote,
+) {
+  const read = async () => {
+    const raw = await execute(node, signal, "desktopVersions");
+    const { packages, digest } = JSON.parse(raw);
+    check(typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest), "DEPLOY_CHECK");
+    check(packages?.xrdp && packages["xfce4-session"] && packages.xorgxrdp, "DEPLOY_CHECK");
+    const changes: string[] = [];
+    for (const [name, pair] of Object.entries(packages)) {
+      check(/^[a-z0-9-]{1,32}$/.test(name) && Array.isArray(pair) && pair.length === 2 &&
+        pair.every(v => typeof v === "string" && /^[0-9A-Za-z.+:~-]{1,96}$/.test(v)), "DEPLOY_CHECK");
+      if (pair[0] !== pair[1]) changes.push(name + "  " + pair[0] + " → " + pair[1]);
+    }
+    const current = "xrdp " + packages.xrdp[0] + " · XFCE 会话 " + packages["xfce4-session"][0];
+    return { digest, update: { current, latest: changes.length ? changes.length + " 个组件" : current,
+      packages: changes, canUpgrade: !!changes.length, kind: "stable" as const } };
+  };
+  const { update, digest } = await read();
+  if (!confirm) return update;
+  check(update.canUpgrade, "DEPLOY_CONFLICT");
+  check(await confirm(update.packages), "DECLINED");
+  signal.throwIfAborted();
+  check(await execute(node, signal, "desktopUpgrade", digest) === "OK", "DESKTOP_APT");
+  return (await read()).update;
 }

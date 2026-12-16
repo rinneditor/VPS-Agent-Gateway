@@ -1266,3 +1266,115 @@ test("installer is staged only after exact size and SHA-256 verification", async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("desktop availability survives restart without a certificate and follows the SSH target", (t) => {
+  const store = storeFor(t);
+  const read = () => new Store(store.dir).records.get(node.id);
+  store.rememberDesktop(node.id, true);
+  assert.equal(read()?.desktopInstalled, true);
+  assert.equal(read()?.fingerprint, undefined);
+  store.save({ ...node, name: "Renamed" });
+  assert.equal(read()?.desktopInstalled, true);
+  store.save(node, "a".repeat(64));
+  store.rememberDesktop(node.id, false);
+  assert.equal(read()?.desktopInstalled, false);
+  assert.equal(read()?.fingerprint, "a".repeat(64));
+  store.save({ ...node, sshAlias: "other" });
+  assert.equal(read()?.desktopInstalled, undefined);
+  assert.equal(read()?.fingerprint, undefined);
+});
+
+test("desktop discovery coalesces, closes its tunnel and never guesses on failure", async () => {
+  for (const status of ["ready", "unconfigured", "stopped", "offline"]) {
+    let opened = 0, closed = 0;
+    const m = new Monitor(node, () => {}, () => true,
+      async (_node, dest, signal) => {
+        assert.equal(dest, 8000);
+        opened++;
+        return { port: 12345, signal, async close() { closed++; } };
+      },
+      () => ({
+        async refresh() { if (status === "offline") throw Error("offline"); },
+        async request() { return { desktop: { status } }; },
+      }) as unknown as Gateway);
+    await Promise.all([m.discoverDesktop(), m.discoverDesktop()]);
+    assert.equal(m.view.desktopAvailable, status === "offline" ? undefined : status !== "unconfigured");
+    assert.equal(m.view.state, "offline");
+    assert.equal(opened, 1);
+    assert.equal(closed, 1);
+    if (status !== "offline") await m.discoverDesktop();
+    assert.equal(opened, 1);
+  }
+});
+
+test("a missing gateway endpoint pauses reconnect attempts", async () => {
+  let closed = false;
+  const m = new Monitor(node, () => {}, () => true,
+    async (_node, _dest, signal) => ({ port: 12345, signal, async close() {} }),
+    (_node, pipe) => ({
+      signal: pipe.signal,
+      async refresh() {},
+      async request() { throw new VagClientError(404, "NOT_FOUND", ""); },
+      async close() { closed = true; },
+    }) as unknown as Gateway);
+  await assert.rejects(m.connect(), VagClientError);
+  assert.equal(m.view.state, "paused");
+  assert.equal(m.view.error, "GATEWAY_API_MISSING");
+  assert.ok(closed);
+  await m.stop();
+});
+
+import { manageGateway } from "../electron/initialize";
+test("gateway updater confirms only a newer bundled version and passes the expected version", async () => {
+  const signal = new AbortController().signal;
+  const calls: string[] = [];
+  const run = async (_n: unknown, _s: unknown, step: string, expected?: string) => {
+    calls.push(step);
+    if (step === "version") return "0.1.0";
+    assert.equal(expected, "0.1.0");
+    return "OK";
+  };
+  const info = await manageGateway(node, signal, undefined, run);
+  assert.ok(info.canUpgrade);
+  await assert.rejects(manageGateway(node, signal, async () => false, run), /DECLINED/);
+  assert.deepEqual(calls, ["version", "version"]);
+  const result = await manageGateway(node, signal, async () => true, run);
+  assert.equal(result.current, info.latest);
+  assert.equal(result.canUpgrade, false);
+  assert.equal(calls.at(-1), "upgrade");
+  await assert.rejects(manageGateway(node, signal, async () => true, async () => "999.0.0"), /DEPLOY_CONFLICT/);
+  assert.throws(() => setupScript("upgrade", "invalid"), /DEPLOY_CONFLICT/);
+  for (const op of ["checkGateway", "upgradeGateway"]) {
+    assert.deepEqual(validate(false, op, { id: node.id }), { id: node.id });
+    assert.throws(() => validate(false, op, { id: node.id, version: "2.0.0" }));
+    assert.throws(() => validate(true, op, { id: node.id }));
+  }
+});
+
+import { manageRemoteDesktop } from "../electron/initialize";
+test("desktop updates confirm an exact package plan and reread installed versions", async () => {
+  const signal = new AbortController().signal;
+  let installed = false;
+  const digest = "a".repeat(64);
+  const execute = async (_n: unknown, _s: unknown, step: string, expected?: string) => {
+    if (step === "desktopVersions") return JSON.stringify({ digest, packages: {
+      xrdp: [installed ? "2" : "1", "2"], "xfce4-session": ["4.18", "4.18"], xorgxrdp: ["1", "1"],
+    } });
+    assert.equal(step, "desktopUpgrade");
+    assert.equal(expected, digest);
+    installed = true;
+    return "OK";
+  };
+  await assert.rejects(manageRemoteDesktop(node, signal, async () => false, execute), /DECLINED/);
+  assert.equal(installed, false);
+  const result = await manageRemoteDesktop(node, signal, async changes => {
+    assert.deepEqual(changes, ["xrdp  1 → 2"]);
+    return true;
+  }, execute);
+  assert.equal(result.canUpgrade, false);
+  assert.ok(result.current.includes("xrdp 2"));
+  for (const op of ["checkRemoteDesktop", "upgradeRemoteDesktop"]) {
+    assert.throws(() => validate(true, op, { id: node.id }));
+    assert.throws(() => validate(false, op, { id: node.id, packages: ["other"] }));
+  }
+});

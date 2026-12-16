@@ -30,6 +30,60 @@ def payload(bad=False):
 
 
 class TestInitialize(unittest.TestCase):
+    def test_upgrade_preserves_backup_and_rolls_back(self):
+        for success in (True, False):
+            with TemporaryDirectory() as folder:
+                cli = Path(folder) / "vag.mjs"
+                cli.write_bytes(b"original")
+                with patch.object(init, "CLI", cli), patch.object(init, "PAYLOAD", payload()), \
+                        patch.object(init, "gateway_state", return_value="ready"), \
+                        patch.object(init, "gateway_version", return_value="0.1.0"), \
+                        patch.object(init, "idle_gateway", return_value=True), \
+                        patch.object(init, "run", return_value=Mock(returncode=0)), \
+                        patch.object(init, "restart_and_verify", side_effect=[success, True]):
+                    result = init.upgrade_gateway("0.1.0", "1.0.0")
+                    self.assertEqual(result, "OK" if success else "GATEWAY_RESTORED")
+                    self.assertEqual((cli.parent / "vag.mjs.previous").read_bytes(), b"original")
+                    expected = (ROOT / "dist/vag.mjs").read_bytes().replace(b"\r\n", b"\n")
+                    self.assertEqual(cli.read_bytes(), expected if success else b"original")
+
+    def test_upgrade_blocks_busy_stale_and_downgrade(self):
+        with patch.object(init, "gateway_state", return_value="ready"), \
+                patch.object(init, "gateway_version", return_value="1.0.0"), \
+                patch.object(init, "idle_gateway", return_value=False), patch.object(init, "stage") as stage:
+            self.assertEqual(init.upgrade_gateway("1.0.0", "1.1.0"), "GATEWAY_BUSY")
+            self.assertEqual(init.upgrade_gateway("0.1.0", "1.1.0"), "DEPLOY_CONFLICT")
+            self.assertEqual(init.upgrade_gateway("1.0.0", "0.1.0"), "DEPLOY_CONFLICT")
+            stage.assert_not_called()
+
+    def test_desktop_packages_use_installed_candidates_only(self):
+        policy = b"xrdp:\n  Installed: 1.0\n  Candidate: 1.1\nthunar:\n  Installed: (none)\n  Candidate: 1.0\n"
+        with patch.object(init, "run", return_value=Mock(returncode=0, stdout=policy)):
+            self.assertEqual(init.desktop_versions(), {"xrdp": ["1.0", "1.1"]})
+
+    def test_desktop_independent_updates(self):
+        pkgs = {"xrdp": ["1", "2"], "xfce4-session": ["1", "1"], "xorgxrdp": ["1", "1"]}
+        with patch.object(init, "gateway_state", return_value="ready"), \
+                patch.object(init, "desktop_state", return_value="missing") as state, \
+                patch.object(init, "desktop_versions", return_value=pkgs) as versions, \
+                patch.object(init, "run") as run, patch.object(init, "install", return_value=True) as install:
+            self.assertEqual(init.desktop_update(), "DESKTOP_MISSING")
+            versions.assert_not_called()
+            state.return_value = "ready"
+            digest = json.loads(init.desktop_update())["digest"]
+            self.assertEqual(init.desktop_update("stale"), "DEPLOY_CONFLICT")
+            run.return_value = Mock(returncode=0, stdout=b"connected")
+            self.assertEqual(init.desktop_update(digest), "RDP_BUSY")
+            ok = Mock(returncode=0, stdout=b"")
+            run.side_effect = [ok, ok, Mock(returncode=0, stdout=b"Inst xrdp [1] (2)\nInst other [1] (2)")]
+            self.assertEqual(init.desktop_update(digest), "DESKTOP_PLAN")
+            install.assert_not_called()
+            versions.side_effect = [pkgs, dict(pkgs, xrdp=["2", "2"])]
+            run.side_effect = [ok, ok, Mock(returncode=0, stdout=b"Inst xrdp [1] (2)")]
+            self.assertEqual(init.desktop_update(digest), "OK")
+            self.assertIn("--only-upgrade", install.call_args.args)
+            self.assertEqual(install.call_args.args[-1], "xrdp=2")
+
     def test_install_gateway_with_real_files(self):
         staged = []
         def fake_install(command, path):

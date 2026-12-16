@@ -9,6 +9,7 @@ import {
   Settings2,
   ArrowUpRight,
   MonitorUp,
+  Download,
   Layers3,
   CirclePlus,
   ChevronRight,
@@ -42,6 +43,7 @@ import {
 } from "../../shared";
 import type { ProfileSummary } from "vps-agent-gateway/protocol";
 import { GenerateKey, type KeyRequest } from "./GenerateKey";
+import { NodeUpdates } from "./NodeUpdates";
 import { Initialize } from "./Initialize";
 import { WindowBar } from "./WindowBar";
 import { DesktopPane } from "./DesktopPane";
@@ -66,10 +68,18 @@ const errors: Record<string, string> = {
   DEPLOY_PLATFORM: "需要 Ubuntu 22.04、24.04 或 26.04 x64、systemd 和支持免密 sudo 的普通用户。",
   DEPLOY_CHECK: "无法检查 VPS，请确认 SSH、Python 3、ss 和 systemd 可用。",
   DEPLOY_CONFLICT: "服务状态已变更或存在残留配置，已停止部署。",
+  GATEWAY_MISSING: "网关未安装或未运行，请先检查节点初始化状态。",
+  GATEWAY_BUSY: "有任务或授权会话正在运行，请结束后再更新。",
+  GATEWAY_RESTORED: "新版验证失败，已恢复并验证旧版。",
+  GATEWAY_RECOVERY: "服务未能恢复，请检查 vag.service 和备份 ~/.vag/bin/vag.mjs.previous。",
   DEPLOY_BUSY: "正在初始化节点，请稍后再试。",
   DEPLOY_DISK: "磁盘空间不足，请为网关、桌面和 Swap 留出空间。",
   DEPLOY_SWAP: "检测到未启用的 /swapfile，已保留原文件。",
   DEPLOY_GATEWAY: "网关未通过安装或健康检查，请检查软件源、磁盘与 vag 用户服务。",
+  DESKTOP_PLAN: "更新还涉及其他依赖，请在节点上检查 APT 更新计划。",
+  DESKTOP_APT: "桌面软件包更新未完成，请检查 APT 软件源和安装状态。",
+  DESKTOP_SUDO: "更新桌面需要免密 sudo 权限。",
+  DESKTOP_MISSING: "未安装远程桌面。",
   DEPLOY_DESKTOP: "桌面未就绪，请检查 XFCE 和 xrdp 服务。",
   DEPLOY_TIMEOUT: "等待超时，远端安装可能仍在运行。",
   DEPLOY_FAILED: "部署未完成，已安装的组件会保留。",
@@ -126,6 +136,7 @@ const errors: Record<string, string> = {
   SSH_ALIAS: "请输入本机 SSH 配置中的有效别名。",
   INVALID_INPUT: "请检查输入格式。",
   PROXY_CONFIG: "请填写有效的回环代理地址与 SSH 目标。",
+  GATEWAY_API_MISSING: "网关缺少所需接口，已暂停重试。请核对节点并升级远端 VAG 服务端后重新连接。",
   NEED_UPDATE: "旧节点不支持安全删除，请更新网关。",
   DISCONNECT_FIRST: "请先断开此节点。",
   CONNECTION: "无法确认结果，请检查网络并刷新。",
@@ -429,6 +440,8 @@ function App() {
     [saving, setSaving] = useState(false),
     [now, clock] = useState(Date.now());
   const [keyRequest, setKeyRequest] = useState<KeyRequest>();
+  const [updatesId, setUpdatesId] = useState("");
+  const updatingNode = nodes.find(n => n.config.id === updatesId);
   const [init, setInit] = useState<{ id: string; auto: boolean }>();
   const initializing = nodes.find((n) => n.config.id === init?.id);
   const timer = useRef<number>(0);
@@ -438,9 +451,15 @@ function App() {
   const info = view?.info,
     rdp = view?.rdp,
     d = info?.desktop,
-    gatewayOnly = !rdp && !(view?.desktopAvailable ?? (d && d.status !== "unconfigured")),
+    desktopUnknown = !rdp && view?.desktopAvailable === undefined && !d,
+    gatewayOnly = !rdp && (view?.desktopAvailable ?? (d ? d.status !== "unconfigured" : undefined)) === false,
     profiles = view?.profiles,
     runs = view?.runs;
+  useEffect(() => {
+    if (!node || !desktopUnknown || init || updatesId || view.state !== "offline") return;
+    const timer = window.setTimeout(() => void window.vag.call("discoverDesktop", { id: node.id }), 350);
+    return () => window.clearTimeout(timer);
+  }, [node?.id, desktopUnknown, init, updatesId, view?.state]);
   const popup = (v: string) => {
     message(v);
     clearTimeout(timer.current);
@@ -758,6 +777,11 @@ function App() {
                 <Server />
                 初始化
               </button>
+              <button className="plain updateEntry" title="检查 VAG 服务端和 VPB 更新"
+                disabled={!!rdp || view.state === "connecting" || view.state === "retry"}
+                onClick={() => setUpdatesId(node.id)}>
+                <Download /><span>节点更新</span>
+              </button>
               <button className="icon" title="刷新节点" onClick={() => call("refresh")}>
                 <RefreshCw />
               </button>
@@ -830,7 +854,7 @@ function App() {
                   )}
                 </div>
                 <h2>
-                  {gatewayOnly ? "轻量授权盒" : rdp?.embedded
+                  {desktopUnknown ? "连接节点" : gatewayOnly ? "轻量授权盒" : rdp?.embedded
                     ? "桌面会话"
                     : rdp?.stage === "opened"
                       ? "已唤起远程桌面"
@@ -839,7 +863,7 @@ function App() {
                         : "远程桌面"}
                 </h2>
                 <p>
-                  {gatewayOnly ? "在远端浏览器中登录 CLI，无需安装远程桌面。" : rdp?.port
+                  {desktopUnknown ? "可直接打开桌面，或使用轻量授权盒登录 CLI。" : gatewayOnly ? "在远端浏览器中登录 CLI，无需安装远程桌面。" : rdp?.port
                     ? "127.0.0.1:" + rdp.port + " · TLS 已核验"
                     : online
                       ? d
@@ -882,13 +906,17 @@ function App() {
                         <Monitor />
                         {rdp ? "正在核验…" : view.state === "connecting" ? "正在连接…" : "打开远程桌面"}
                       </button>
-                      <button
+                      {desktopUnknown ? (
+                        <button disabled={view.state === "connecting"} onClick={openBox}>
+                          <PanelTop /> 轻量授权盒
+                        </button>
+                      ) : <button
                         disabled={!!rdp}
                         title="使用系统客户端，需要自行输入远端账户密码"
                         onClick={() => call("external")}
                       >
                         <ArrowUpRight /> 外部客户端
-                      </button>
+                      </button>}
                       {node.rdpLocalPort && (
                         <button disabled={!!rdp} onClick={() => call("forward")}>
                           仅开启转发
@@ -1258,6 +1286,12 @@ function App() {
             )}
           </form>
         </div>
+      )}
+      {updatingNode && (
+        <NodeUpdates install={() => {
+          setInit({ id: updatesId, auto: false });
+          setUpdatesId("");
+        }} key={updatesId} view={updatingNode} errors={errors} close={() => setUpdatesId("")} />
       )}
       {init && initializing && (
         <Initialize

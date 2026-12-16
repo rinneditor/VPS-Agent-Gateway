@@ -13,8 +13,9 @@ for (const file of ["scripts/install.sh", "dist/vag.mjs"]) {
   const data = Buffer.from((await readFile("../" + file, "utf8")).replace(/\r\n/g, "\n"));
   files[file] = [gzipSync(data).toString("base64"), createHash("sha256").update(data).digest("hex")];
 }
+const gatewayVersion = JSON.parse(await readFile("../package.json", "utf8")).version;
 const bundle = {
-  define: { __VAG_PAYLOAD__: JSON.stringify(Buffer.from(JSON.stringify(files)).toString("base64")) },
+  define: { __GATEWAY_VERSION__: JSON.stringify(gatewayVersion), __VAG_PAYLOAD__: JSON.stringify(Buffer.from(JSON.stringify(files)).toString("base64")) },
   loader: { ".py": "text" },
   bundle: true,
   target: "node22",

@@ -1270,11 +1270,30 @@ main.desktopPane {
 .initError {
   background: #fff5e7;
 }
-.initProgress progress {
+.initTrack {
+  height: 4px;
+  margin-bottom: 10px;
+  border-radius: 4px;
+  background: #d3e3fa;
+  overflow: hidden;
+  contain: paint;
+}
+.initTrack::before {
+  content: "";
   display: block;
-  width: 100%;
-  height: 5px;
-  margin-bottom: 8px;
+  width: 36%;
+  height: 100%;
+  background: var(--blue);
+  border-radius: inherit;
+  animation: initSweep 1.4s ease-in-out infinite alternate;
+  will-change: transform;
+}
+@keyframes initSweep {
+  from { transform: translateX(0); }
+  to { transform: translateX(177.77%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .initTrack::before { animation: none; width: 100%; opacity: .55; }
 }
 .initialize .right .plain {
   margin-right: auto;
@@ -1358,4 +1377,19 @@ main.desktopPane {
 }
 .vpbVersions .plain {
   color: var(--blue);
+}
+
+.nodeUpdate > div {
+  gap: 8px;
+  min-height: 32px;
+}
+.nodeUpdate > div > svg {
+  color: #416796;
+}
+.nodeUpdate span {
+  color: #197151;
+  font-size: 12px;
+}
+@media (max-width: 1000px) {
+  .pageTop .updateEntry span { display: none; }
 }

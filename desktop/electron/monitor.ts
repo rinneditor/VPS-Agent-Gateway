@@ -40,6 +40,39 @@ export class Monitor {
   ) {
     this.view = { config, state: "offline", auth: {}, cancelling: [] };
   }
+  onDesktop?: (installed: boolean) => void;
+  private discovery?: AbortController;
+  setDesktop(installed: boolean) {
+    this.view.desktopAvailable = installed;
+    this.onDesktop?.(installed);
+  }
+  cancelDiscovery() {
+    this.discovery?.abort();
+  }
+  async discoverDesktop() {
+    if (this.discovery || this.view.state !== "offline" || this.view.desktopAvailable !== undefined) return;
+    const controller = (this.discovery = new AbortController());
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    try {
+      const pipe = await this.open(this.view.config, 8000, signal);
+      try {
+        signal.throwIfAborted();
+        const gateway = this.make(this.view.config, pipe);
+        await gateway.refresh();
+        const info = await gateway.request((c, s) => c.info(s));
+        if (!signal.aborted && info.desktop && this.view.desktopAvailable === undefined) {
+          this.setDesktop(info.desktop.status !== "unconfigured");
+          this.notify();
+        }
+      } finally {
+        await pipe.close();
+      }
+    } catch {
+      // An unreachable gateway says nothing about whether a desktop is installed.
+    } finally {
+      this.discovery = undefined;
+    }
+  }
   private schedule(task: () => void, ms: number) {
     clearTimeout(this.timer);
     this.timer = setTimeout(task, ms);
@@ -47,7 +80,7 @@ export class Monitor {
   private lost(life: AbortController, err: unknown) {
     if (life !== this.active || life.signal.aborted) return;
     this.drop();
-    const code = errorCode(err);
+    const code = err instanceof VagClientError && err.status === 404 ? "GATEWAY_API_MISSING" : errorCode(err);
     this.view.error = code;
     if (
       [
@@ -59,6 +92,7 @@ export class Monitor {
         "UNAUTHORIZED",
         "PORT",
         "AUTH_RATE_LIMIT",
+        "GATEWAY_API_MISSING",
       ].includes(code)
     ) {
       this.view.state = "paused";
@@ -72,6 +106,7 @@ export class Monitor {
     this.notify();
   }
   connect(): Promise<Gateway> {
+    this.cancelDiscovery();
     if (this.connecting) return this.connecting;
     if (this.link && this.view.state === "online") return Promise.resolve(this.link);
     clearTimeout(this.timer);
@@ -129,7 +164,7 @@ export class Monitor {
     const auth = Object.fromEntries(
       Object.entries(this.view.auth).filter(([k]) => profiles.some((p) => profileKey(p) === k)),
     );
-    if (info.desktop) this.view.desktopAvailable = info.desktop.status !== "unconfigured";
+    if (info.desktop) this.setDesktop(info.desktop.status !== "unconfigured");
     Object.assign(this.view, { info, profiles, runs, auth, gatewayMs, last: Date.now(), error: undefined });
     this.mark(runs);
     this.notify();
@@ -234,6 +269,7 @@ export class Monitor {
     }
   }
   async stop() {
+    this.cancelDiscovery();
     this.cancelRoute();
     this.view.desktopError = undefined;
     this.view.state = "offline";

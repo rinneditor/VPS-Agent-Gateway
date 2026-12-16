@@ -100,6 +100,7 @@ export type Notice =
       message: string;
     };
 export const mainOps = [
+  "discoverDesktop",
   "checkDesktopUpdate",
   "init",
   "save",
@@ -108,6 +109,10 @@ export const mainOps = [
   "copyPublicKey",
   "showPublicKey",
   "inspectNode",
+  "checkRemoteDesktop",
+  "upgradeRemoteDesktop",
+  "checkGateway",
+  "upgradeGateway",
   "checkVpb",
   "upgradeVpb",
   "deployNode",
@@ -138,7 +143,9 @@ export const mainOps = [
 export const loginOps = ["init", "input", "tab", "clipboard", "code", "ack", "close"] as const;
 export type Operation = (typeof mainOps)[number] | (typeof loginOps)[number];
 export type GeneratedKey = { path: string; fingerprint: string };
-export type VpbUpdate = {
+export type VpbUpdate = ComponentUpdate;
+export type ComponentUpdate = {
+  packages?: string[];
   current: string;
   latest: string;
   kind: "none" | "offline" | "stable";
@@ -155,7 +162,7 @@ export interface Bridge {
     path?: string;
     generated?: GeneratedKey;
     inventory?: Inventory;
-    update?: VpbUpdate;
+    update?: ComponentUpdate;
   }>;
   listen(fn: (event: Notice) => void): () => void;
 }

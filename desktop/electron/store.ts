@@ -104,7 +104,7 @@ export function config(raw: Record<string, unknown>): NodeConfig {
   }
   return out;
 }
-type NodeRecord = { config: NodeConfig; fingerprint?: string; sealedVpb?: string };
+type NodeRecord = { desktopInstalled?: boolean; config: NodeConfig; fingerprint?: string; sealedVpb?: string };
 export function privateRoot(dir: string) {
   mkdirSync(dir, { mode: 0o700, recursive: true });
   check(
@@ -183,7 +183,10 @@ export class Store {
               /^[A-Za-z0-9+/]+=*$/.test(sealedVpb)),
           "CONFIG_INVALID",
         );
-        this.records.set(clean.id, { config: clean, fingerprint: entry.fingerprint || undefined, sealedVpb });
+        this.records.set(clean.id, {
+          config: clean, fingerprint: entry.fingerprint || undefined, sealedVpb,
+          desktopInstalled: typeof entry.desktopInstalled === "boolean" ? entry.desktopInstalled : undefined,
+        });
       }
     }
   }
@@ -204,7 +207,14 @@ export class Store {
       (["sshAlias", "sshProxyUrl", "sshProxyTarget"] as const).every((k) => previous.config[k] === clean[k]);
     const pin = fingerprint ?? (same ? previous.fingerprint : undefined);
     check(!pin || /^[a-f0-9]{64}$/.test(pin));
-    this.commit(new Map(this.records).set(clean.id, { config: clean, fingerprint: pin, sealedVpb }));
+    const desktopInstalled = fingerprint ? true : previous && sshBinding(previous.config) === sshBinding(clean)
+      ? previous.desktopInstalled : undefined;
+    this.commit(new Map(this.records).set(clean.id, { config: clean, fingerprint: pin, sealedVpb, desktopInstalled }));
+  }
+  rememberDesktop(id: string, installed: boolean) {
+    const record = this.records.get(id);
+    if (!record || record.desktopInstalled === installed) return;
+    this.commit(new Map(this.records).set(id, { ...record, desktopInstalled: installed }));
   }
   remove(id: string) {
     const next = new Map(this.records);

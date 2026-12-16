@@ -233,7 +233,7 @@ export function Initialize({
         )}
         {phase && (
           <div className="initProgress" role="status">
-            <progress />
+            <div className="initTrack" aria-hidden="true" />
             {steps[phase]}…
           </div>
         )}

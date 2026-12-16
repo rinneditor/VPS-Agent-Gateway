@@ -27,7 +27,7 @@ import { validate } from "./ipc";
 import { bindVpb, importVpb } from "./vpb";
 import { setupOptions, manageVpb } from "./vpb-bootstrap";
 import { probeRoute } from "./route";
-import { inspectNode, deployNode } from "./initialize";
+import { inspectNode, deployNode, manageGateway, manageRemoteDesktop } from "./initialize";
 import { generateKey } from "./keypair";
 import { verifyHost } from "./host-trust";
 import { setTrustRoot } from "./tunnel";
@@ -106,7 +106,16 @@ function windowFor(login: boolean) {
 }
 function add(node: NodeConfig) {
   const monitor = new Monitor(node, notify, () => main.isVisible() && !main.isMinimized());
-  monitor.view.desktopAvailable = !!store.records.get(node.id)?.fingerprint;
+  const record = store.records.get(node.id);
+  monitor.view.desktopAvailable = record?.desktopInstalled ?? (record?.fingerprint ? true : undefined);
+  monitor.onDesktop = (installed) => {
+    if (nodes.get(node.id)?.monitor !== monitor) return;
+    try {
+      store.rememberDesktop(node.id, installed);
+    } catch {
+      // A cache write failure must not interrupt an authenticated gateway connection.
+    }
+  };
   if (isVpb(node))
     bindVpb(
       node,
@@ -330,6 +339,7 @@ async function command(op: string, a: Record<string, unknown>) {
       }
     }
     store.save(node, undefined, imported);
+    old?.monitor.cancelDiscovery();
     old?.monitor.cancelRoute();
     add(node);
     menu();
@@ -348,10 +358,14 @@ async function command(op: string, a: Record<string, unknown>) {
     case "remove":
       check(m.view.state === "offline" && !m.view.rdp, "DISCONNECT_FIRST");
       store.remove(m.view.config.id);
+      m.cancelDiscovery();
       m.cancelRoute();
       nodes.delete(m.view.config.id);
       menu();
       break;
+    case "discoverDesktop":
+      await m.discoverDesktop();
+      return;
     case "connect":
       await m.connect();
       break;
@@ -524,7 +538,7 @@ async function boot() {
         else shell.showItemInFolder(key.path + ".pub");
         return { ok: true };
       }
-      if (op === "inspectNode" || op === "deployNode" || op === "checkVpb" || op === "upgradeVpb") {
+      if (op === "checkRemoteDesktop" || op === "upgradeRemoteDesktop" || op === "inspectNode" || op === "deployNode" || op === "checkGateway" || op === "upgradeGateway" || op === "checkVpb" || op === "upgradeVpb") {
         const id = String(a.id);
         const entry = nodes.get(id);
         check(entry, "NODE_CHANGED");
@@ -535,6 +549,44 @@ async function boot() {
         imports.add(job);
         initializing.add(id);
         try {
+          entry.monitor.cancelDiscovery();
+          if (op === "checkRemoteDesktop" || op === "upgradeRemoteDesktop") {
+            check(op === "checkRemoteDesktop" || state === "offline", "DISCONNECT_FIRST");
+            try {
+              const update = await manageRemoteDesktop(node, job.signal, op === "upgradeRemoteDesktop"
+                ? async (changes) => {
+                    const answer = await dialog.showMessageBox(main, {
+                      type: "warning", title: "更新远程桌面", message: node.name + " · " + node.sshAlias,
+                      detail: "仅升级以下已安装的桌面组件。桌面服务可能重启，请先保存工作并退出桌面会话。\n\n" + changes.join("\n"),
+                      buttons: ["取消", "更新远程桌面"], cancelId: 0, defaultId: 0,
+                    });
+                    return answer.response === 1;
+                  } : undefined);
+              entry.monitor.setDesktop(true);
+              notify();
+              return { ok: true, update };
+            } catch (error) {
+              if (errorCode(error) === "DESKTOP_MISSING") {
+                entry.monitor.setDesktop(false);
+                notify();
+              }
+              throw error;
+            }
+          }
+          if (op === "checkGateway" || op === "upgradeGateway") {
+            check(op === "checkGateway" || state === "offline", "DISCONNECT_FIRST");
+            const update = await manageGateway(node, job.signal, op === "upgradeGateway"
+              ? async (from, to) => {
+                  const result = await dialog.showMessageBox(main, {
+                    type: "question", title: "更新 VAG 服务端",
+                    message: node.name + " · " + node.sshAlias + "  " + from + " → " + to,
+                    detail: "将备份并替换网关程序，重启用户服务。保留账号、配置、远程桌面和 VPB。验证失败时尝试恢复上一版。",
+                    buttons: ["取消", "确认更新"], defaultId: 0, cancelId: 0,
+                  });
+                  return result.response === 1;
+                } : undefined);
+            return { ok: true, update };
+          }
           if (op === "checkVpb" || op === "upgradeVpb") {
             check(op === "checkVpb" || state === "offline", "DISCONNECT_FIRST");
             const update = await manageVpb(
@@ -560,7 +612,7 @@ async function boot() {
           }
           const updateDesktop = (status: string) => {
             if (status === "blocked") return;
-            entry.monitor.view.desktopAvailable = status === "ready";
+            entry.monitor.setDesktop(status === "ready");
             notify();
           };
           if (op === "inspectNode") {
