@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "rootDir": "src/sdk",
+    "outDir": "dist"
+  },
+  "include": ["src/sdk/protocol.ts", "src/sdk/client.ts", "src/sdk/rdp.ts"]
+}

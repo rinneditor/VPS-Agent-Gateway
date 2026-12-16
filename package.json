@@ -1,0 +1,26 @@
+{
+  "name": "vps-agent-gateway",
+  "version": "1.0.0",
+  "description": "Loopback HTTP and SSE gateway for isolated native agent CLIs",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.0.0" },
+  "bin": { "vag": "./dist/vag.mjs" },
+  "exports": {
+    "./protocol": { "types": "./dist/protocol.d.ts", "import": "./dist/protocol.js" },
+    "./rdp": { "types": "./dist/rdp.d.ts", "import": "./dist/rdp.js" },
+    "./client": { "types": "./dist/client.d.ts", "import": "./dist/client.js" }
+  },
+  "files": ["dist", "docs/PROTOCOL-v1.md", "scripts/install.sh"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json && node scripts/build.mjs",
+    "test": "node scripts/test.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3"
+  }
+}

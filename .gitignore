@@ -1,0 +1,5 @@
+node_modules/
+dist/
+/release/
+docs/[0-9][0-9]_*.md
+
