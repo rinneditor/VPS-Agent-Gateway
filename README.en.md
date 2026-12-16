@@ -8,6 +8,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/rinneditor/VPS-Agent-Gateway/releases/latest"><img src="https://img.shields.io/github/v/release/rinneditor/VPS-Agent-Gateway?logo=github&amp;label=Release&amp;color=0D9488&amp;style=flat&amp;labelColor=334155" alt="Release"></a>
+  <img src="https://img.shields.io/badge/Desktop-Windows-3275CC?style=flat&amp;labelColor=334155" alt="Desktop Windows">
+  <img src="https://img.shields.io/badge/Server-Linux-7665BC?style=flat&amp;labelColor=334155" alt="Server Linux">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-54758B?style=flat&amp;labelColor=334155" alt="License MIT"></a>
+</p>
+
+<p align="center">
   <strong>Run your AI agents and browser on the same VPS.</strong><br>
   Claude Code · Codex · Antigravity
 </p>
