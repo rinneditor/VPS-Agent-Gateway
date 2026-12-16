@@ -103,3 +103,16 @@ npm run package
 如需本地调试，在上面的构建流程中把最后一行换成 `npm run build` 和 `npm start`。首次启动或打包前如缺少 Electron 二进制，执行 `node node_modules/electron/install.js`。
 
 Windows x64 使用系统 .NET Framework 编译器构建原生宿主。首次构建会从官方 GitHub 发行页获取固定版本的 sing-box，验证压缩包与核心文件摘要。离线构建可以事先准备 `desktop/node_modules/.cache/vag-core/sing-box-1.14.9-windows-amd64.zip`。`npm run package` 在仓库根目录的 `release/` 生成 NSIS 安装器、blockmap、SHA-256 和 `win-unpacked/`。普通安装运行 `VAG Desktop Setup 1.0.1.exe`，免安装使用 `win-unpacked/VAG Desktop.exe` 并保留同目录文件。升级前从托盘退出旧版本。节点和用户确认过的指纹存在当前用户的私有配置目录，Windows 默认位置为 `%USERPROFILE%\.vag-desktop\private\nodes.json`。不会把本机配置和密钥打进分发包。应用未单独做代码签名。当前便携包构建和图形验收目标为 Windows x64。
+
+## 发布 Windows 客户端
+
+日常向 main 推送代码不会发布安装包。在 GitHub Actions 的 Windows release 页面手动运行工作流可以完成一次试构建，不会创建 Release。
+
+发布前确认 main 已推送，使用下一个正式版本号打标签，例如：
+
+```sh
+git tag v1.0.2
+git push origin v1.0.2
+```
+
+工作流从标签读取客户端版本，仅在构建环境中更新版本号。测试、打包及附件校验通过后发布安装器和 SHA-256 文件。服务端版本独立维护。请将个人开发笔记保存在 docs/private/，提交前检查暂存区。

@@ -1,0 +1,89 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - name: Resolve desktop version
+        shell: pwsh
+        run: |
+          $version = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$') { throw 'Expected vMAJOR.MINOR.PATCH' }
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - run: npm ci
+      - run: npm run build
+      - run: npm --prefix desktop ci
+      - run: npm --prefix desktop run typecheck
+      - name: Generate disposable test certificate
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tests/fixtures | Out-Null
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=localhost" -keyout tests/fixtures/rdp-test-key.pem -out tests/fixtures/rdp-test-cert.pem
+      - run: npm --prefix desktop test
+      - name: Package Windows x64
+        shell: pwsh
+        run: |
+          npm --prefix desktop version $env:VERSION --no-git-tag-version --allow-same-version --ignore-scripts
+          if ($LASTEXITCODE) { throw 'Version failed' }
+          npm --prefix desktop run package
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          $source = "release/VAG Desktop Setup $env:VERSION.exe"
+          $hash = (Get-FileHash $source).Hash.ToLowerInvariant()
+          if ($hash -ne (Get-Content "$source.sha256" -Raw).Split(' ')[0]) { throw 'Checksum mismatch' }
+          New-Item -ItemType Directory upload | Out-Null
+          $name = "VAG-Desktop-Setup-$env:VERSION.exe"
+          Copy-Item $source "upload/$name"
+          "$hash  $name" | Set-Content "upload/$name.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: upload/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Publish verified installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          name="VAG-Desktop-Setup-${GITHUB_REF_NAME#v}.exe"
+          sha256sum -c "$name.sha256"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "VAG Desktop $GITHUB_REF_NAME" "$name" "$name.sha256"
+          id=$(gh api "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id")
+          for file in "$name" "$name.sha256"; do
+            digest=$(gh api "repos/$GH_REPO/releases/$id/assets" --jq ".[] | select(.name == \"$file\") | .digest")
+            test "$digest" = "sha256:$(sha256sum "$file" | cut -d ' ' -f1)"
+          done
+          gh release edit "$GITHUB_REF_NAME" --draft=false
