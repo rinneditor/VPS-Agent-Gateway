@@ -6,8 +6,9 @@ import { authStatus, commandFor, detect, emitDelta, emitUsage, loginViaPty,
   record, stdinPrompt, streamRun, string, withRunFiles } from "./common.js";
 import type { CliRunner, JsonRecord, RunnerOptions, RunSink } from "./common.js";
 import { capture, spawnManaged } from "./process.js";
+import { codexEntry } from "./codex-entry.js";
+import { buildCleanChildEnv } from "../security/guard.js";
 
-const BIN = "codex";
 const FILE_CREDENTIALS = "cli_auth_credentials_store=file";
 const BRIDGE_TOKEN_ENV = "VAG_MCP_BRIDGE_TOKEN";
 const IMAGE_EXTENSIONS = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" } as const;
@@ -67,6 +68,7 @@ function tomlString(value: string): string {
 }
 
 export function codexRunner(opts: RunnerOptions): CliRunner {
+  const entry = () => codexEntry(buildCleanChildEnv({ ...opts, home: opts.probeHome }).PATH!);
   const execute = opts.execute ?? spawnManaged;
   const getAuth = async (profile: Profile, signal?: AbortSignal) => {
     const api = await readCodexApi(profile);
@@ -75,7 +77,7 @@ export function codexRunner(opts: RunnerOptions): CliRunner {
       return authStatus("authenticated");
     }
     try {
-      const result = await capture(execute, commandFor(opts, profile, BIN, ["-c", FILE_CREDENTIALS, "login", "status"], signal));
+      const result = await capture(execute, commandFor(opts, profile, await entry(), ["-c", FILE_CREDENTIALS, "login", "status"], signal));
       const text = result.stdout + "\n" + result.stderr;
       if (/\b(?:token|credentials?)\b[^\r\n]*\bexpired\b/i.test(text)) return authStatus("expired");
       if (/\bnot logged in\b/i.test(text)) return authStatus("unauthenticated");
@@ -87,9 +89,18 @@ export function codexRunner(opts: RunnerOptions): CliRunner {
     return authStatus("unknown");
   };
   return {
-    detect: () => detect(opts, "codex", BIN, true),
+    detect: async () => detect(opts, "codex", await entry(), true),
     authStatus: getAuth,
-    startLogin: (profile, ctx) => loginViaPty(opts, profile, ctx, "codex -c " + FILE_CREDENTIALS + " login", getAuth),
+    async startLogin(profile, ctx) {
+      const bin = await entry();
+      const cmd = bin === "codex" ? bin : '"$VAG_CODEX_ENTRY"';
+      return loginViaPty(opts, profile, ctx, cmd + " -c " + FILE_CREDENTIALS + " login", getAuth, {
+        prepareCommand(command) {
+          if (bin !== "codex") command.env.VAG_CODEX_ENTRY = bin;
+          return command;
+        },
+      });
+    },
     async run(profile, req, ctx) {
       await withRunFiles(profile, async (put) => {
         const args = ["exec", ...(req.sessionId ? ["resume", "--all"] : []), "--json", "--skip-git-repo-check",
@@ -124,7 +135,7 @@ export function codexRunner(opts: RunnerOptions): CliRunner {
         for (const imagePath of paths) args.push("--image", relative(ctx.cwd, imagePath));
         if (req.sessionId) args.push(req.sessionId);
         args.push("-");
-        const command = commandFor(opts, profile, BIN, args, ctx.signal);
+        const command = commandFor(opts, profile, await entry(), args, ctx.signal);
         if (api) command.env.VAG_CODEX_API_KEY = api.apiKey;
         if (bridge) command.env[BRIDGE_TOKEN_ENV] = bridge.token;
         await streamRun(execute, { ...command, cwd: ctx.cwd, input: stdinPrompt(req) }, ctx.sink, createCodexParser);

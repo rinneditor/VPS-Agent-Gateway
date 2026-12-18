@@ -1,4 +1,10 @@
 import { codexTurn } from "../runners/native-codex.js";
+import { codexControl } from "../runners/codex-control.js";
+import { ReapedLaunchError } from "../runners/isolated-native.js";
+import { accountRelay } from "../runners/isolated-account.js";
+import type { RelayTarget } from "../runners/api-relay.js";
+import { accountPermitted, requireAccount, type AccountHost } from "./account-roles.js";
+import { apiPermitted, checkApiBinding, checkApiTarget, ownedApi, type ApiHost } from "./api-roles.js";
 import { claudeChannel } from "../runners/native-claude.js";
 import { randomUUID, createHash } from "node:crypto";
 import type { Duplex } from "node:stream";
@@ -7,7 +13,7 @@ import { NATIVE_CHANNEL, type NativeCreate, type NativeLease, type NativeReply, 
   type GuardPolicySummary, type NativeCapabilities } from "../sdk/protocol.js";
 import type { Grant, Grants } from "../security/grants.js";
 import { GatewayError, ProfileConcurrencyGuard, redactSecrets } from "../security/guard.js";
-import { profileKey, type ProfileStore } from "../security/profiles.js";
+import { profileKey, readCodexApi, type ProfileStore } from "../security/profiles.js";
 import { capabilities, unavailable, nativeArgs, verifyNative, type ManagedNative, type NativeContext,
   type NativeHost, type NativeTarget } from "../runners/native.js";
 import { WorkspaceLocks } from "./workspace-locks.js";
@@ -19,6 +25,7 @@ interface Pending {
   resolve(value: NativeReply): void; reject(error: Error): void; timer: NodeJS.Timeout;
 }
 interface Entry {
+  control?: ReturnType<typeof codexControl>;
   recheck(): Promise<void>; grant: Grant; view: NativeLease; signature: string; input: NativeCreate; target: NativeTarget; hard: number;
   filters?: ReturnType<typeof claudeChannel>; stop: AbortController; detach: () => void; free: () => void;
   resume?: () => void; socket?: Duplex; response?: ServerResponse; opening?: Promise<ManagedNative>; child?: ManagedNative;
@@ -26,6 +33,7 @@ interface Entry {
   authDigest?: string; binding: string; features: string[]; toolFailed?: boolean;
 }
 export interface NativeOptions {
+  standard?: boolean; accountHost?: AccountHost; apiHost?: ApiHost; hasWorkspaces?: boolean;
   grants: Grants; host: NativeHost; profiles: ProfileStore; guard: ProfileConcurrencyGuard;
   policy: GuardPolicySummary; allowedProfile(id: string): boolean; allowedWorkspace(id: string): boolean;
   busy(key: string): boolean; now?: () => number;
@@ -54,13 +62,48 @@ export class NativeLeases {
   }
   permitted(g?: Grant): g is Grant {
     return !!g && g.state === "active" && this.options.grants.usable(g) &&
-      g.scopes.includes("node:read") && g.scopes.includes("native:use");
+      g.scopes.includes("node:read") && g.scopes.includes("native:use") &&
+      (!this.options.standard || !!this.options.hasWorkspaces || this.#canUseRole(g));
+  }
+  #canUseRole(g: Grant) {
+    return g.scopes.includes("runs:use") && (!this.options.standard ||
+      accountPermitted(this.options.accountHost, g, "runs:use") || apiPermitted(this.options.apiHost, g));
   }
   async capabilities(g: Grant): Promise<NativeCapabilities> {
     if (!this.permitted(g)) denied();
-    return { nodeId: g.nodeId, bootId: this.bootId, version: 1,
-      adapters: await bounded(capabilities(this.options.host, g.scopes.includes("runs:use")), 5000)
-        .catch(() => { throw unavailable(); }) };
+    const adapters = await bounded(capabilities(this.options.host, this.#canUseRole(g)), 5000)
+      .catch(() => { throw unavailable(); });
+    for (const a of adapters) {
+      if (!this.options.standard || !a.available || a.cli !== "codex") continue;
+      if (a.remotePart === "role") {
+        a.features.push("workspace-root-sha256");
+        if (accountPermitted(this.options.accountHost, g, "runs:use")) a.features.push("account-revision");
+        if (apiPermitted(this.options.apiHost, g)) a.features.push("api-revision");
+      } else a.features.push("workspace-mount-v1");
+    }
+    return { nodeId: g.nodeId, bootId: this.bootId, version: 1, adapters };
+  }
+  async #role(g: Grant, r: NativeCreate, signal: AbortSignal, launch = false): Promise<RelayTarget | undefined> {
+    if (r.remotePart !== "role") return;
+    if (!this.#canUseRole(g) || (r.apiRevision === undefined && !this.options.allowedProfile(r.profileId))) denied();
+    if (this.options.standard && !r.workspaceRootDigest) throw unavailable("BINDING_CHANGED");
+    if (r.apiRevision !== undefined && !apiPermitted(this.options.apiHost, g)) denied();
+    const profile = await this.options.profiles.get(r.profileId);
+    if (profile.cli !== r.cli || profile.instanceId !== r.profileInstanceId) throw unavailable("BINDING_CHANGED");
+    if (r.apiRevision !== undefined) {
+      const api = await ownedApi(profile, g, this.options.apiHost);
+      checkApiBinding(profile, api, { instanceId: r.profileInstanceId, revision: r.apiRevision });
+      checkApiTarget(api, this.options.apiHost!);
+      return launch ? { baseUrl: api.baseUrl, apiKey: api.apiKey, model: api.model } : undefined;
+    }
+    if (profile.cli === "codex" && await readCodexApi(profile)) denied();
+    if (this.options.standard || this.options.accountHost || r.accountRevision !== undefined) {
+      if (!accountPermitted(this.options.accountHost, g, "runs:use")) denied();
+      if (!r.accountRevision) throw unavailable("BINDING_CHANGED");
+      await requireAccount(this.options.accountHost!, profile,
+        { instanceId: r.profileInstanceId, revision: r.accountRevision }, signal);
+      if (launch) return accountRelay(profile, r.accountRevision);
+    }
   }
   occupied(key: string) { return this.#roles.has(key); }
   async lockWorkspace(root: string, workspace: string) {
@@ -98,7 +141,7 @@ export class NativeLeases {
     const r = parseNative(data);
     if (!this.permitted(g)) denied();
     if (r.bootId !== this.bootId || r.nodeId !== g.nodeId) throw unavailable("BINDING_CHANGED");
-    if (r.remotePart === "role" ? !g.scopes.includes("runs:use") || !this.options.allowedProfile(r.profileId)
+    if (r.remotePart === "role" ? !this.#canUseRole(g) || !r.apiRevision && !this.options.allowedProfile(r.profileId)
       : !this.options.allowedWorkspace(r.vpsWorkspace)) denied();
     const key = this.#key(g, r.runId);
     const signature = createHash("sha256").update(JSON.stringify(r, Object.keys(r).sort())).digest("hex");
@@ -112,6 +155,7 @@ export class NativeLeases {
     if (old) return { ...old.view };
     const cap = (await this.capabilities(g)).adapters.find(a => a.cli === r.cli && a.remotePart === r.remotePart);
     if (!cap?.available || !cap.permissions.includes(r.permissionMode)) throw unavailable(cap?.reason);
+    await this.#role(g, r, AbortSignal.timeout(8000));
     const target = await targetFor(this.options.profiles, r);
     const tree = r.remotePart === "executor" ? await this.#workspaces.identify(target.root!) : undefined;
     const resource = r.remotePart === "role" ? profileKey(r.profileId) : tree!.ids[0]!;
@@ -218,16 +262,22 @@ export class NativeLeases {
       const current = await targetFor(this.options.profiles, r).catch(() => { throw unavailable("BINDING_CHANGED"); });
       await e.recheck();
       if (JSON.stringify(current) !== JSON.stringify(e.target)) throw unavailable("BINDING_CHANGED");
+      const relay = await this.#role(e.grant, r, signal, true);
       signal.throwIfAborted();
       e.opening = this.options.host.launch({ cli: r.cli, part: r.remotePart, args: nativeArgs(r), target: current,
-        mode: r.permissionMode, signal, leaseId: e.view.leaseId });
+        mode: r.permissionMode, signal, leaseId: e.view.leaseId, relay });
       const child = e.child = await e.opening;
       const lost = () => { if (!e.cleanup) void this.#finish(e, "failed", "CHANNEL_LOST"); };
       child.channel.on("error", lost).once("close", lost).once("end", lost);
       void child.exited.then(lost, lost);
       signal.throwIfAborted();
       const premature = () => { child.channel.pause(); lost(); };
-      child.channel.on("data", premature);
+      if (child.codexControl) {
+        if (r.cli !== "codex" || r.remotePart !== "role" || !r.workspaceRootDigest || !input.execAuth)
+          throw unavailable("ISOLATION_UNAVAILABLE");
+        e.resume?.();
+        e.control = codexControl(child.channel, socket, input.execAuth, lost);
+      } else child.channel.on("data", premature);
       const { env, tools } = await verifyNative(child, r, current, e.view.leaseId, signal, input.execAuth);
       const latest = await targetFor(this.options.profiles, r).catch(() => { throw unavailable("BINDING_CHANGED"); });
       await e.recheck();
@@ -236,10 +286,13 @@ export class NativeLeases {
         throw unavailable("CHANNEL_LOST");
       if (this.#now() >= e.view.expiresAt) throw unavailable("LEASE_EXPIRED");
       signal.throwIfAborted();
-      child.channel.pause();
-      child.channel.off("data", premature);
-      e.resume?.();
-      if (r.cli === "claude-code") {
+      if (!e.control) {
+        child.channel.pause();
+        child.channel.off("data", premature);
+        e.resume?.();
+      }
+      if (e.control) e.control.promote();
+      else if (r.cli === "claude-code") {
         const filters = e.filters = claudeChannel(r.permissionMode, tools);
         filters.requests.on("error", lost);
         filters.responses.on("error", lost);
@@ -257,6 +310,7 @@ export class NativeLeases {
       e.view.state = "running";
       if (r.remotePart === "role") {
         const { execAuth: _, ...message } = input;
+        if (!message.model && child.defaultModel) message.model = child.defaultModel;
         const result = child.appServer && env
           ? await codexTurn(child.appServer, message as NativeStart, this.#context(e), env, r.permissionMode)
           : await child.turn?.(message as NativeStart, this.#context(e), env);
@@ -266,7 +320,8 @@ export class NativeLeases {
       }
     } catch (error) {
       if (!e.cleanup) {
-        const allowed = ["LEASE_EXPIRED", "BINDING_CHANGED", "ISOLATION_UNAVAILABLE", "INTERACTION_STALE", "TOOL_FAILED", "CAPABILITY_UNAVAILABLE"];
+        const allowed = ["LEASE_EXPIRED", "BINDING_CHANGED", "ISOLATION_UNAVAILABLE", "INTERACTION_STALE",
+          "TOOL_FAILED", "CAPABILITY_UNAVAILABLE", "CLI_AUTH_EXPIRED", "CLI_UNAVAILABLE", "API_CHANGED", "API_TARGET"];
         await this.#finish(e, "failed", error instanceof GatewayError && allowed.includes(error.code) ? error.code : "CHANNEL_LOST");
       }
     }
@@ -284,7 +339,10 @@ export class NativeLeases {
       if (drain) e.socket?.pause();
       const { bootId, runId, leaseId } = e.view;
       const key = this.#key(e.grant, runId);
-      const task = e.opening ? e.opening.then(child => child.stop(drain)).catch(() => false) : Promise.resolve(true);
+      e.control?.close();
+      e.control = undefined;
+      const task = e.opening ? e.opening.then(child => child.stop(drain)).catch(error => error instanceof ReapedLaunchError)
+        : Promise.resolve(true);
       const confirmed = await bounded(task, 5000).catch(() => false) === true;
       const release = () => {
         if (this.#entries.get(key) !== e || this.bootId !== bootId || e.view.leaseId !== leaseId ||

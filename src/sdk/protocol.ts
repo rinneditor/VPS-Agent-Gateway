@@ -16,6 +16,7 @@ export type LocalPathPolicy = "sanitize" | "reject";
 export type ImageMediaType = "image/png" | "image/jpeg" | "image/webp";
 
 export interface RunnerInfo {
+  unavailableReason?: "not-found" | "probe-failed";
   cli: CliId;
   available: boolean;
   version: string | null;
@@ -79,7 +80,8 @@ export interface ApiSlot {
   baseUrl: string;
   model: string;
 }
-export type CodexApiDraft = Partial<CodexApi> & Pick<CodexApi, "baseUrl"> &
+export const CODEX_DEFAULT_API = "https://api.openai.com/v1";
+export type CodexApiDraft = Partial<CodexApi> &
   Partial<Pick<ApiSlot, "profile" | "instanceId" | "revision">>;
 export type CodexApiAction = "models" | "test" | "create" | "update";
 export interface CodexApiResult { models: string[]; slot?: ApiSlot }
@@ -91,6 +93,8 @@ export interface ProfileRecord {
   createdAt: number;
 }
 export interface ProfileSummary extends ProfileRecord {
+  /** Opaque credential generation, including an initial, not-yet-signed-in slot. */
+  accountBinding?: AccountBinding;
   api?: ApiSlot;
   apiModel?: string;
   busy: boolean;
@@ -140,18 +144,19 @@ export type BrowserInputRequest = { profileId: string } & (
 );
 export interface BrowserTabRequest { profileId: string; tabId: string }
 
-export type LoginMode = "client-proxy" | "remote-browser";
-export interface ProfileLoginRequest { mode?: LoginMode; clearBrowserCacheOnComplete?: boolean }
+export type AccountBinding = Pick<ApiSlot, "instanceId" | "revision">;
+export type LoginMode = "client-proxy" | "remote-browser" | "client-browser";
+export interface ProfileLoginRequest { mode?: LoginMode; clearBrowserCacheOnComplete?: boolean; accountBinding?: AccountBinding }
 export type LoginCallbackSpec =
   | { kind: "loopback"; port: number; path: string }
   | { kind: "code"; redirectOrigin: string; redirectPath: string };
-export interface LoginCallbackRequest { callbackUrl?: string; code?: string; state?: string }
+export interface LoginCallbackRequest { callbackUrl?: string; code?: string; state?: string; loginId?: string }
 export interface LoginCallbackResponse { ok: true }
 
 export type LoginStreamEvent =
   | { type: "waiting"; profileId: string }
   | { type: "browser_opened"; profileId: string }
-  | { type: "auth_url"; profileId: string; url: string; callback: LoginCallbackSpec }
+  | { type: "auth_url"; profileId: string; url: string; callback: LoginCallbackSpec; loginId?: string }
   | { type: "succeeded"; profileId: string; auth: ProfileAuthStatus }
   | { type: "failed"; profileId: string; code: string; message: string }
   | { type: "aborted"; profileId: string; reason: string };
@@ -159,6 +164,7 @@ export type LoginStreamEvent =
 export interface RunImage { mediaType: ImageMediaType; dataBase64: string }
 export interface McpBridge { url: string; token: string; serverName?: string }
 export interface RunChatRequest {
+  accountBinding?: AccountBinding;
   apiBinding?: Pick<ApiSlot, "instanceId" | "revision">;
   runId?: string;
   profileId: string;
@@ -225,6 +231,8 @@ export function validPairRequest(input: unknown): input is PairRequest {
 }
 
 export const NATIVE_CHANNEL = "vag-native-v1";
+export const supportedNativeVersion = (cli: "codex" | "claude-code", version: string) =>
+  cli === "codex" ? version === "0.178.0" || version === "0.177.4" : cli === "claude-code" && version === "2.1.351";
 export type NativePart = "role" | "executor";
 export type NativeVendor = { cli: "codex"; transport: "codex-exec-ws" } |
   { cli: "claude-code"; transport: "claude-mcp-stdio" };
@@ -235,7 +243,8 @@ export type NativeCapability = NativeVendor & {
 export interface NativeCapabilities { version: 1; nodeId: string; bootId: string; adapters: NativeCapability[] }
 export interface NativeIdentity { nodeId: string; bootId: string; runId: string; bindingId: string }
 export type NativeCreate = NativeIdentity & { version: 1; permissionMode: PermissionMode; timeoutSec: number } & (
-  (NativeVendor & { remotePart: "role"; profileId: string; profileInstanceId: string; workspaceKey: string }) |
+  (NativeVendor & { remotePart: "role"; profileId: string; profileInstanceId: string; workspaceKey: string;
+    accountRevision?: string; apiRevision?: string; workspaceRootDigest?: string }) |
   ({ remotePart: "executor"; vpsWorkspace: string; expectedWorkspaceKey?: string } &
     ({ cli: "codex"; transport: "codex-exec-ws"; execAuthDigest: string } |
      { cli: "claude-code"; transport: "claude-mcp-stdio" })));

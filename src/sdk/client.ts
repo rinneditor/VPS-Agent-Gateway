@@ -1,5 +1,5 @@
 import type { NativeCapabilities, NativeCreate, NativeEvent, NativeLease, NativeReply, NativeStart } from "./protocol.js";
-import { NATIVE_CHANNEL } from "./protocol.js";
+import { NATIVE_CHANNEL, supportedNativeVersion } from "./protocol.js";
 import type {
   BrowserClipboardResponse, BrowserInputRequest, BrowserStartRequest, BrowserStartResponse, BrowserStopRequest,
   BrowserStopResponse, BrowserStreamEvent,
@@ -508,7 +508,7 @@ export function negotiateNative(remote: NativeCapabilities, local: NativeCapabil
   const eligible = (caps: NativeCapabilities, direction: string) => caps?.version === 1 && !!caps.nodeId && !!caps.bootId &&
     Array.isArray(caps.adapters) && caps.adapters.find(a => a?.available === true && a.cli === cli &&
       a.transport === (cli === "codex" ? "codex-exec-ws" : "claude-mcp-stdio") && a.remotePart === direction &&
-      a.cliVersion === (cli === "codex" ? "0.178.0" : "2.1.351") && Array.isArray(a.permissions) && a.permissions.includes(mode) &&
+      supportedNativeVersion(cli, a.cliVersion) && Array.isArray(a.permissions) && a.permissions.includes(mode) &&
       Array.isArray(a.features) && a.features.includes("workspace-bound") && a.features.includes("cancel"));
   if (!["role", "executor"].includes(part) || !["codex", "claude-code"].includes(cli) ||
       !["plan", "default", "auto"].includes(mode)) return;

@@ -1,4 +1,6 @@
 import { NativeLeases } from "./native-leases.js";
+import { accountBinding, accountPermitted, checkAccount, directCallback, requireAccount,
+  standardScopes, type AccountHost } from "./account-roles.js";
 import type { NativeHost } from "../runners/native.js";
 import { control } from "../security/control.js";
 import { fail, type Grant, type Grants } from "../security/grants.js";
@@ -43,6 +45,7 @@ export interface GatewayOptions {
   nativeClock?: () => number;
   visibleProfiles?: readonly string[];
   visibleWorkspaces?: readonly string[];
+  accountHost?: AccountHost;
   // Embedded hosts alone can supply a separately isolated runtime and an explicit resource policy.
   clients?: { grants: Grants; profiles: readonly string[]; workspaces: readonly string[]; isolated?: boolean };
   host?: string;
@@ -158,6 +161,7 @@ export async function startGateway(options: GatewayOptions) {
   const concurrency = new ProfileConcurrencyGuard(policy);
   const profiles = await ProfileStore.open(options.home);
   const apiHost = options.apiHost;
+  const accountHost = options.accountHost;
   const env = { timezone, user: hostUser(), cliDirs: hostCliDirs() };
   const browser = new BrowserManager(options.browserDriver ?? nativeBrowserDriver(env));
   const probeDesktop = options.probeDesktop ?? probeDesktopStatus;
@@ -168,13 +172,11 @@ export async function startGateway(options: GatewayOptions) {
   let grants = options.clients?.grants;
   const allowedProfile = (id: string) => (options.clients?.profiles ?? options.visibleProfiles ?? []).includes(id);
   const allowedWorkspace = (id: string) => (options.clients?.workspaces ?? options.visibleWorkspaces ?? []).includes(id);
-  const native = options.nativeHost && options.clients?.isolated && grants ? new NativeLeases({
-    host: options.nativeHost, grants, profiles, guard: concurrency, policy, allowedProfile, allowedWorkspace,
-    busy: key => {
-      const box = browser.status();
-      return jobs.has(key) || mutations.has(key) || (box.status !== "stopped" && profileKey(box.profileId) === key);
-    }, now: options.nativeClock,
-  }) : undefined;
+  let native: NativeLeases | undefined;
+  function browserBusy(key: string) {
+    const box = browser.status();
+    return box.status !== "stopped" && profileKey(box.profileId) === key;
+  }
   const loginOwners = new Map<string, string>();
   const runs = new Map<string, { owner?: string; abort: AbortController; info: ActiveRunInfo }>();
   const loginCallbacks = new Map<string, LoginCallbackHandler>();
@@ -229,7 +231,13 @@ export async function startGateway(options: GatewayOptions) {
       if (profile.cli === "codex" && await readCodexApi(profile))
         throw new GatewayError(409, "API_CONFIGURED", "Log out of the API profile first.");
       const mode = input.mode ?? "remote-browser";
-      const proxy = mode === "client-proxy";
+      const direct = mode === "client-browser";
+      const proxy = mode !== "remote-browser";
+      if (direct) {
+        if (!accountHost || !loginOwners.has(profileKey(id))) fail("PAIR_FORBIDDEN");
+        await checkAccount(profile, input.accountBinding);
+        if (browserBusy(profileKey(id))) throw new GatewayError(409, "PROFILE_BUSY", "The profile is in use.");
+      }
       const signal = AbortSignal.any([jobSignal, proxy ? AbortSignal.timeout(PROXY_LOGIN_TIMEOUT_MS)
         : browser.signalFor(profile.id, session)]);
       signal.throwIfAborted();
@@ -239,12 +247,22 @@ export async function startGateway(options: GatewayOptions) {
       let terminal: LoginStreamEvent;
       try {
         try {
-          const auth = await runners[profile.cli].startLogin(profile, proxy ? {
+          const runner = direct ? accountHost! : runners[profile.cli];
+          const auth = await runner.startLogin(profile, mode !== "remote-browser" ? {
             signal, emit: stream.emit, mode,
             onAuthUrl(url, callback, submit) {
               if (signal.aborted || loginCallbacks.has(key)) return;
-              loginCallbacks.set(key, submit);
-              stream.emit({ type: "auth_url", profileId: id, url, callback });
+              const loginId = direct ? randomUUID() : undefined;
+              const validate = direct ? directCallback(url, callback) : undefined;
+              let used = false;
+              loginCallbacks.set(key, async input => {
+                if (signal.aborted || input.loginId !== loginId) throw loginNotActive();
+                if (direct && used) throw new GatewayError(409, "LOGIN_CALLBACK_USED", "Callback already submitted.");
+                validate?.(input);
+                used = true;
+                await submit(input);
+              });
+              stream.emit({ type: "auth_url", profileId: id, url, callback, loginId });
             },
           } : {
             signal, emit: stream.emit, mode,
@@ -293,14 +311,25 @@ export async function startGateway(options: GatewayOptions) {
     const runId = req.runId ?? randomUUID();
     await withProfile(req.profileId, disconnect.signal, async (jobSignal) => {
       const profile = await profiles.get(req.profileId);
-      const pairedApi = grant && apiPermitted(apiHost, grant);
+      const pairedApi = grant && profile.cli === "codex" && !!await readCodexApi(profile);
+      const account = grant && !pairedApi && accountHost && accountPermitted(accountHost, grant, "runs:use");
       const api = pairedApi || req.apiBinding ? await ownedApi(profile, grant, apiHost) : undefined;
+      if (req.accountBinding && !account) fail("PAIR_FORBIDDEN");
       if (api) checkApiBinding(profile, api, req.apiBinding);
       if (pairedApi) {
         if (!apiHost || !api || req.workspaceMode !== "vps-workspace" || !req.vpsWorkspace ||
             !allowedWorkspace(req.vpsWorkspace) || req.mcpBridge ||
             (req.permissionMode !== "plan" && req.permissionMode !== "auto")) fail("PAIR_FORBIDDEN");
         checkApiTarget(api, apiHost);
+      }
+      if (grant && !pairedApi) {
+        if (!allowedProfile(profile.id) || (req.vpsWorkspace && !allowedWorkspace(req.vpsWorkspace))) fail("PAIR_FORBIDDEN");
+        if (account) {
+          if (profile.cli !== "codex" || req.workspaceMode !== "vps-workspace" || !req.vpsWorkspace ||
+              req.mcpBridge || (req.permissionMode !== "plan" && req.permissionMode !== "auto")) fail("PAIR_FORBIDDEN");
+          if (browserBusy(profileKey(profile.id))) throw new GatewayError(409, "PROFILE_BUSY", "The profile is in use.");
+          await requireAccount(accountHost!, profile, req.accountBinding, jobSignal);
+        } else if (!options.clients?.isolated || !options.runners || req.sessionId) fail("PAIR_FORBIDDEN");
       }
       if (req.images?.length && profile.cli === "antigravity") {
         throw new GatewayError(400, "IMAGES_UNSUPPORTED", "This runner does not accept image attachments.");
@@ -330,8 +359,8 @@ export async function startGateway(options: GatewayOptions) {
         stream.emit({ type: "started", runId, sessionId, cli: profile.cli });
       }
       try {
-        const runner = pairedApi ? apiHost! : runners[profile.cli];
-        await runner.run(profile, req, { cwd, signal, sink: {
+        const runner = pairedApi ? apiHost! : account ? accountHost! : runners[profile.cli];
+        await runner.run(profile, req, { cwd, signal, grantId: grant?.grantId, sink: {
           session(id) {
             if (typeof id === "string" && id.length > 0 && id.length <= 256) {
               sessionId = id;
@@ -366,17 +395,20 @@ export async function startGateway(options: GatewayOptions) {
 
   async function listProfiles(grant?: Grant): Promise<ListProfilesResponse> {
     const records = await profiles.listWithBrowserCache();
-    return { profiles: records.filter(record => !grant || (record.ownerGrant
+    return { profiles: await Promise.all(records.filter(record => !grant || (record.api
       ? apiPermitted(apiHost, grant) && record.ownerGrant === grant.grantId : allowedProfile(record.id)))
-      .map(({ ownerGrant, ...record }) => {
+      .map(async ({ ownerGrant, ...record }) => {
       const key = profileKey(record.id);
       const activeRunIds = [...runs.values()].filter(run => !grant || run.owner === grant.grantId).map(run => run.info)
         .filter(run => profileKey(run.profileId) === key).map(run => run.runId);
-      const busy = jobs.has(key) || mutations.has(key) || !!native?.occupied(key);
+      const busy = jobs.has(key) || mutations.has(key) || !!native?.occupied(key) || browserBusy(key);
       if (!grant) return { ...record, busy, activeRunIds };
+      const account = !ownerGrant && record.cli === "codex" && (accountPermitted(accountHost, grant, "runs:use") ||
+        accountPermitted(accountHost, grant, "profiles:manage")) ? await accountBinding(await profiles.get(record.id)) : undefined;
       return { id: record.id, cli: record.cli, createdAt: record.createdAt, instanceId: record.instanceId,
-        ...(ownerGrant ? { api: record.api, apiModel: record.apiModel } : {}), busy, hasBrowserCache: false, activeRunIds };
-    }) };
+        ...(ownerGrant ? { api: record.api, apiModel: record.apiModel } : {}), accountBinding: account,
+        busy, hasBrowserCache: false, activeRunIds };
+    })) };
   }
 
   async function dispatch(req: IncomingMessage, res: ServerResponse, expectation?: "continue" | "invalid"): Promise<void> {
@@ -431,11 +463,13 @@ export async function startGateway(options: GatewayOptions) {
       }
       const apiRoute = route?.match(/^\/v1\/codex-api\/(models|test|create|update)$/)?.[1];
       const pairedApi = grant && apiPermitted(apiHost, grant);
+      const accountRun = grant && accountPermitted(accountHost, grant, "runs:use");
+      const accountLogin = grant && accountPermitted(accountHost, grant, "profiles:manage");
       if (grant) {
         if (grant.state !== "active" || disconnect.signal.aborted) fail("PAIR_FORBIDDEN");
         const canRead = grant.scopes.includes("node:read");
         const isolated = options.clients?.isolated && options.runners;
-        const canRun = pairedApi || isolated && grant.scopes.includes("runs:use");
+        const canRun = pairedApi || accountRun || isolated && grant.scopes.includes("runs:use");
         const manage = isolated && options.browserDriver && grant.scopes.includes("profiles:manage");
         const action = method + " " + route;
         const profileRoute = route?.match(/^\/v1\/profiles\/([^/]+)\/(auth|login|login\/callback|logout|delete-if-idle)$/);
@@ -444,6 +478,15 @@ export async function startGateway(options: GatewayOptions) {
         } else if (canRun && (action === "GET /v1/runs" || action === "POST /v1/runs" ||
           /^POST \/v1\/runs\/[^/]+\/cancel$/.test(action))) {
           // Only the caller's own runs are visible.
+        } else if ((accountRun || accountLogin) && profileRoute?.[2] === "auth" && method === "GET" &&
+            allowedProfile(readId(profileRoute[1]!))) {
+          // The credential source is checked inside the profile lock.
+        } else if (accountLogin && method === "POST" && route?.match(/^\/v1\/profiles\/([^/]+)(?:\/login(?:\/callback)?)?$/)) {
+          const id = validateProfileId(readId(route.split("/")[3]!));
+          if (!allowedProfile(id) || req.headers.origin !== undefined || req.headers["sec-fetch-site"] !== undefined)
+            fail("PAIR_FORBIDDEN");
+          if (profileRoute?.[2] === "login" && (body as ProfileLoginRequest)?.mode !== "client-browser") fail("PAIR_FORBIDDEN");
+          if (profileRoute?.[2] === "login/callback" && loginOwners.get(profileKey(id)) !== grant.grantId) fail("PAIR_FORBIDDEN");
         } else if (pairedApi && ((method === "POST" && apiRoute) ||
             (profileRoute?.[2] === "auth" && method === "GET") ||
             (profileRoute?.[2] === "delete-if-idle" && method === "POST"))) {
@@ -467,8 +510,10 @@ export async function startGateway(options: GatewayOptions) {
           const { grantId, scopes, expiresAt } = grant;
           json(res, 200, { protocolVersion: PROTOCOL_VERSION, gatewayVersion: GATEWAY_VERSION, timezone, buildId,
             nodeId: grant.nodeId, capabilities: ["client-pairing-v1", ...(pairedApi ? ["codex-api-roles-v1"] : []),
+              ...(accountRun ? ["codex-account-roles-v1"] : []), ...(accountLogin ? ["client-browser-login-v1"] : []),
               ...(native?.permitted(grant) ? ["native-channels-v1"] : [])], clientGrant: { grantId, scopes, expiresAt },
-            runners: pairedApi ? [apiHost!.info] : [], profiles: (await listProfiles(grant)).profiles.map(p => p.id), browser: { status: "stopped" },
+            runners: pairedApi ? [apiHost!.info] : accountRun || accountLogin ? [accountHost!.info] : [],
+            profiles: (await listProfiles(grant)).profiles.map(p => p.id), browser: { status: "stopped" },
             guard: policy } satisfies NodeInfoResponse);
           return;
         }
@@ -504,9 +549,12 @@ export async function startGateway(options: GatewayOptions) {
         const id = validateProfileId(readId(match[1]));
         if (method === "POST" && !match[2]) {
           const { cli } = parseProfileRequest(body);
+          if (grant && (!accountLogin || cli !== "codex" || Object.keys(body as object).length !== 1)) fail("PAIR_FORBIDDEN");
           const profile = await mutate(id, async (key) => {
             requireIdle(key);
-            return profiles.create(id, cli);
+            const created = await profiles.create(id, cli);
+            if (grant) await accountBinding(await profiles.get(id));
+            return created;
           });
           json(res, 201, profile);
           return;
@@ -514,12 +562,18 @@ export async function startGateway(options: GatewayOptions) {
         if (method === "GET" && match[2] === "auth") {
           const status = await withProfile(id, disconnect.signal, async (signal) => {
             const profile = await profiles.get(id);
-            if (pairedApi && apiHost) {
+            if (grant && profile.cli === "codex" && await readCodexApi(profile)) {
+              if (!pairedApi || !apiHost) fail("PAIR_FORBIDDEN");
               const api = await ownedApi(profile, grant, apiHost);
               checkApiTarget(api, apiHost);
               await probeApi(api, false, signal);
               return { status: "authenticated", updatedAt: profile.createdAt } as const;
             }
+            if (grant && (accountRun || accountLogin)) {
+              if (!allowedProfile(id) || profile.cli !== "codex") fail("PAIR_FORBIDDEN");
+              return accountHost!.authStatus(profile, signal);
+            }
+            if (grant && pairedApi) fail("PAIR_FORBIDDEN");
             return runners[profile.cli].authStatus(profile, signal);
           });
           json(res, 200, status);
@@ -527,9 +581,11 @@ export async function startGateway(options: GatewayOptions) {
         }
         if (method === "POST" && match[2] === "login") {
           const key = profileKey(id);
+          const input = parseLoginRequest(body);
+          if (input.mode === "client-browser" && !accountLogin || !grant && loginOwners.has(key)) fail("PAIR_FORBIDDEN");
           if (grant && (jobs.has(key) || loginOwners.has(key) || loginCallbacks.has(key))) fail("PAIR_FORBIDDEN");
           if (grant) loginOwners.set(key, grant.grantId);
-          try { await login(id, parseLoginRequest(body), res, disconnect, session); }
+          try { await login(id, input, res, disconnect, session); }
           finally { if (grant) loginOwners.delete(key); }
           return;
         }
@@ -565,6 +621,7 @@ export async function startGateway(options: GatewayOptions) {
           return;
         }
         if (method === "POST" && match[2] === "login/callback") {
+          if (loginOwners.get(profileKey(id)) !== grant?.grantId) fail("PAIR_FORBIDDEN");
           const submit = loginCallbacks.get(profileKey(id));
           if (!submit) throw loginNotActive();
           await submit(parseLoginCallbackRequest(body));
@@ -584,6 +641,7 @@ export async function startGateway(options: GatewayOptions) {
       }
       if (method === "POST" && route === "/v1/browser/start") {
         const input = parseBrowserRequest(body);
+        if (loginOwners.has(profileKey(input.profileId))) throw new GatewayError(409, "PROFILE_BUSY", "The profile is in use.");
         const result = await withProfile(input.profileId, disconnect.signal, async (signal) => {
           const profile = await profiles.get(input.profileId);
           signal.throwIfAborted();
@@ -649,8 +707,7 @@ export async function startGateway(options: GatewayOptions) {
       }
       if (method === "POST" && route === "/v1/runs") {
         const input = parseRunRequest(body, policy);
-        if (grant && !pairedApi && (!allowedProfile(input.profileId) || input.sessionId ||
-          (input.vpsWorkspace && !allowedWorkspace(input.vpsWorkspace)))) fail("PAIR_FORBIDDEN");
+        if (grant && !pairedApi && !allowedProfile(input.profileId)) fail("PAIR_FORBIDDEN");
         await run(input, res, disconnect, grant);
         return;
       }
@@ -716,9 +773,18 @@ export async function startGateway(options: GatewayOptions) {
   try {
     if (options.pairing !== undefined && process.platform === "linux" && !options.clients) {
       try {
-        management = await control(profiles.home, options.pairing, !!apiHost && !!options.visibleWorkspaces?.length);
+        const scopes = standardScopes(!!apiHost?.bases.size && (!!options.visibleWorkspaces?.length || !!options.nativeHost),
+          options.visibleProfiles?.length ? accountHost : undefined, !!options.nativeHost);
+        management = await control(profiles.home, options.pairing, scopes);
         grants = management.grants;
       } catch { log("Client pairing unavailable. Check private storage and control socket."); }
+    }
+    if (options.nativeHost && (options.clients?.isolated || management) && grants) {
+      native = new NativeLeases({
+        standard: !options.clients, accountHost, apiHost, hasWorkspaces: !!options.visibleWorkspaces?.length,
+        host: options.nativeHost, grants, profiles, guard: concurrency, policy, allowedProfile, allowedWorkspace,
+        busy: key => jobs.has(key) || mutations.has(key) || browserBusy(key), now: options.nativeClock,
+      });
     }
     await profiles.sweepStaleTemp();
     ready();

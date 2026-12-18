@@ -16,6 +16,7 @@ export interface Exit { code: number | null; signal: NodeJS.Signals | null }
 export interface ManagedProcess {
   done: Promise<Exit>;
   stop(): Promise<void>;
+  reaped?(): Promise<boolean>;
   writeInput?(data: string): Promise<void>;
 }
 export type Executor = (command: Command) => ManagedProcess;
@@ -92,6 +93,12 @@ export const spawnManaged: Executor = (command) => {
   if (!command.keepStdinOpen) child.stdin.end(command.input);
   return {
     done,
+    async reaped() {
+      await done.catch(() => {});
+      const until = Date.now() + 750;
+      while (send(0) && Date.now() < until) await delay(20);
+      return !send(0);
+    },
     async stop() {
       failAndTerminate();
       await done;

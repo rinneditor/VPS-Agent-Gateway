@@ -35,7 +35,8 @@ export function ProfileFields({ id, info, errors, names }: {
       <label>CLI<select name="cli" value={cli} disabled={busy}
         onChange={e => { setCli(e.target.value); setMode("login"); reset(); }}>
         {info.runners.map(r => <option key={r.cli} value={r.cli} disabled={!r.available}>
-          {names[r.cli]}{!r.available && " · 未安装"}</option>)}
+          {names[r.cli]}{!r.available && (r.unavailableReason === "not-found" ? " · 未找到入口" :
+            r.unavailableReason === "probe-failed" ? " · 启动检测失败" : " · 暂不可用")}</option>)}
       </select></label>
       <label>槽位 ID<input required name="profile" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" placeholder="例如 personal" /></label>
     </div>

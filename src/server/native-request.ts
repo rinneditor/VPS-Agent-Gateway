@@ -16,7 +16,8 @@ export function parseNative(value: unknown): NativeCreate {
   const r = value as NativeCreate;
   const role = r?.remotePart === "role";
   fields(value, ["version", "nodeId", "bootId", "runId", "bindingId", "cli", "remotePart", "transport",
-    "permissionMode", "timeoutSec", ...(role ? ["profileId", "profileInstanceId", "workspaceKey"] :
+    "permissionMode", "timeoutSec", ...(role ? ["profileId", "profileInstanceId", "workspaceKey",
+      ...(r?.cli === "codex" ? ["workspaceRootDigest", "accountRevision", "apiRevision"] : [])] :
       ["vpsWorkspace", "expectedWorkspaceKey", ...(r?.cli === "codex" ? ["execAuthDigest"] : [])])]);
   if (r.version !== 1 || ![r.nodeId, r.bootId, r.bindingId, r.runId].every(opaque) ||
       !["plan", "default", "auto"].includes(r.permissionMode) || !Number.isInteger(r.timeoutSec) ||
@@ -27,6 +28,11 @@ export function parseNative(value: unknown): NativeCreate {
   if (r.remotePart === "role") {
     if (!opaque(r.profileId) || !opaque(r.profileInstanceId) || !opaque(r.workspaceKey)) throw unavailable("BINDING_CHANGED");
     validateProfileId(r.profileId);
+    if ((r.accountRevision !== undefined && r.apiRevision !== undefined) ||
+        (r.accountRevision !== undefined && !opaque(r.accountRevision)) ||
+        (r.apiRevision !== undefined && !opaque(r.apiRevision)) ||
+        (r.workspaceRootDigest !== undefined && (typeof r.workspaceRootDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(r.workspaceRootDigest)))) throw unavailable("BINDING_CHANGED");
   } else if (r.remotePart !== "executor" || typeof r.vpsWorkspace !== "string" || !r.vpsWorkspace ||
       r.vpsWorkspace.length > 240 || (r.expectedWorkspaceKey !== undefined && !opaque(r.expectedWorkspaceKey)) ||
       (r.cli === "codex" && (typeof r.execAuthDigest !== "string" || !/^[a-f0-9]{64}$/.test(r.execAuthDigest))))

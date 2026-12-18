@@ -4,6 +4,7 @@ import { apiBase, parseApi, probeApi } from "../security/codex-api.js";
 import { apiSummary, readCodexApi, replaceCodexApi, validateProfileId } from "../security/profiles.js";
 import type { Profile, ProfileStore, StoredApi } from "../security/profiles.js";
 import type { ApiSlot, CodexApiDraft, CodexApiResult, RunnerInfo } from "../sdk/protocol.js";
+import { CODEX_DEFAULT_API } from "../sdk/protocol.js";
 import type { CliRunner } from "../runners/common.js";
 
 /** Provided only after isolation has been checked. Never fall back to the service runner. */
@@ -55,18 +56,18 @@ export async function apiRequest(ops: Operations, action: string, body: unknown,
       Object.keys(config).some(key => !["profile", "instanceId", "revision", "baseUrl", "model", "apiKey"].includes(key))) {
     throw new GatewayError(400, "API_CONFIG", "Invalid API configuration.");
   }
-  const baseUrl = apiBase(config.baseUrl);
+  const baseUrl = apiBase(config.baseUrl === "" || config.baseUrl === undefined ? CODEX_DEFAULT_API : config.baseUrl);
   checkTarget(baseUrl, grant ? host : undefined);
   const test = action === "test";
   if ((test || action === "models") && config.profile === undefined) {
     if (config.instanceId !== undefined || config.revision !== undefined) changed();
-    return probeApi(parseApi(config, test), test, signal);
+    return probeApi(parseApi({ ...config, baseUrl }, test), test, signal);
   }
   if (typeof config.profile !== "string") throw new GatewayError(400, "API_CONFIG", "Missing API profile.");
   const id = validateProfileId(config.profile);
   if (action === "create") {
     if (config.instanceId !== undefined || config.revision !== undefined) changed();
-    const input = parseApi(config);
+    const input = parseApi({ ...config, baseUrl });
     return ops.change(id, async () => {
       signal.throwIfAborted();
       const record = await ops.profiles.create(id, "codex", input, grant?.grantId);

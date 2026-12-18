@@ -93,6 +93,10 @@ test("API roles · only the complete grant can probe approved remote addresses, 
     if (skip !== "node:read") assert.ok(!(await limited.info()).capabilities?.includes("codex-api-roles-v1"));
   }
   await assert.rejects(client.codexApi("models", { ...config, baseUrl: config.baseUrl + "/unapproved" }), { code: "API_TARGET" });
+  for (const baseUrl of [undefined, ""]) {
+    for (const action of ["models", "test", "create"] as const)
+      await assert.rejects(client.codexApi(action, { ...config, baseUrl }), { code: "API_TARGET" });
+  }
   await assert.rejects(client.createProfile("oauth", "codex"), { status: 403 });
   assert.equal(requests.length, 0);
   assert.deepEqual(await client.codexApi("models", config), { models: ["fixture"] });

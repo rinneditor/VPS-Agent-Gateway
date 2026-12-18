@@ -3,7 +3,7 @@ import { decodeRunImage } from "../security/images.js";
 import { AUTHORIZATION_CODE, MAX_OAUTH_URL } from "../security/oauth.js";
 import { isCliId, validateProfileId } from "../security/profiles.js";
 import { BROWSER_HEIGHT, BROWSER_KEYS, BROWSER_TEXT_LIMIT, BROWSER_WIDTH } from "../sdk/protocol.js";
-import type { BrowserInputRequest, BrowserStartRequest, BrowserStopRequest, BrowserTabRequest, CreateProfileRequest,
+import type { AccountBinding, BrowserInputRequest, BrowserStartRequest, BrowserStopRequest, BrowserTabRequest, CreateProfileRequest,
   GuardPolicySummary, LoginCallbackRequest, McpBridge, ProfileLoginRequest, ProfileLogoutRequest, RunChatRequest,
   RunImage } from "../sdk/protocol.js";
 
@@ -54,9 +54,20 @@ function optionalFlag(body: Record<string, unknown>, name: string): boolean | un
   return value;
 }
 
+function parseAccountBinding(input: unknown): AccountBinding {
+  const b = object(input);
+  if (Object.keys(b).length !== 2 || ![b.instanceId, b.revision].every(v =>
+    typeof v === "string" && /^[a-zA-Z0-9_-]{1,96}$/.test(v))) throw invalidRequest("Invalid account binding.");
+  return { instanceId: b.instanceId as string, revision: b.revision as string };
+}
+
 export function parseLoginRequest(value: unknown): ProfileLoginRequest {
   if (value === undefined) return {};
   const body = object(value);
+  if (body.mode === "client-browser") {
+    if (Object.keys(body).length !== 2) throw invalidRequest("Expected a bound browser login.");
+    return { mode: body.mode, accountBinding: parseAccountBinding(body.accountBinding) };
+  }
   if (Object.keys(body).some((key) => key !== "mode" && key !== "clearBrowserCacheOnComplete") ||
       (body.mode !== undefined && body.mode !== "client-proxy" && body.mode !== "remote-browser")) {
     throw invalidRequest("Choose a supported profile login mode.");
@@ -73,7 +84,12 @@ export function parseLogoutRequest(value: unknown): ProfileLogoutRequest {
 
 export function parseLoginCallbackRequest(value: unknown): LoginCallbackRequest {
   const body = object(value);
-  const { callbackUrl, code, state } = body;
+  const { callbackUrl, code, state, loginId } = body;
+  if (loginId !== undefined) {
+    if (typeof loginId !== "string" || !/^[0-9a-f-]{36}$/.test(loginId)) throw invalidRequest("Invalid login ID.");
+    const { loginId: _, ...rest } = body;
+    return { ...parseLoginCallbackRequest(rest), loginId };
+  }
   if (Object.keys(body).some((key) => key !== "callbackUrl" && key !== "code" && key !== "state")) {
     throw invalidRequest("Invalid login callback fields.");
   }
@@ -204,12 +220,14 @@ export function parseRunRequest(value: unknown, policy: GuardPolicySummary): Run
   }
   const permissionMode = body.permissionMode;
   const apiBinding = body.apiBinding === undefined ? undefined : object(body.apiBinding);
+  if (apiBinding && body.accountBinding !== undefined) throw invalidRequest("Choose one credential source.");
   if (permissionMode !== undefined && permissionMode !== "plan" && permissionMode !== "default" && permissionMode !== "auto") {
     throw invalidRequest("Choose a valid permissionMode.");
   }
   return {
     runId: body.runId === undefined ? undefined : validateRunId(requiredText(body.runId, "runId")),
     profileId: validateProfileId(requiredText(body.profileId, "profileId")),
+    ...(body.accountBinding !== undefined ? { accountBinding: parseAccountBinding(body.accountBinding) } : {}),
     ...(apiBinding ? { apiBinding: { instanceId: requiredText(apiBinding.instanceId, "instanceId"),
       revision: requiredText(apiBinding.revision, "revision") } } : {}),
     message: sanitizeLocalPaths(requiredText(body.message, "message"), policy.pathPolicy),

@@ -49,7 +49,9 @@ function filterSecret(key: string) {
   });
 }
 
-export async function withResponsesRelay<T>(api: CodexApi, signal: AbortSignal,
+export interface RelayTarget extends CodexApi { accountId?: string }
+
+export async function withResponsesRelay<T>(api: RelayTarget, signal: AbortSignal,
     run: (socket: string, ticket: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "vag-api-"));
   const socket = join(dir, "responses.sock");
@@ -73,6 +75,8 @@ export async function withResponsesRelay<T>(api: CodexApi, signal: AbortSignal,
       const response = await fetch(api.baseUrl + "/responses", {
         method: "POST", signal: cancelled, redirect: "error",
         headers: { Authorization: "Bearer " + api.apiKey, "Content-Type": "application/json", Accept: "text/event-stream",
+          ...(api.accountId ? { "ChatGPT-Account-Id": api.accountId, "OpenAI-Beta": "responses=experimental",
+            originator: "codex_cli_rs" } : {}),
           ...(req.headers["content-encoding"] === "zstd" ? { "Content-Encoding": "zstd" } : {}) },
         body: Buffer.concat(chunks, length),
       });

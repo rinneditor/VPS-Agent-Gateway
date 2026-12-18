@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { GatewayError } from "./guard.js";
 import { Grants, ensurePrivate, fail, privatePath } from "./grants.js";
-import { PAIR_LIMIT, pairId, validPairRequest } from "../sdk/protocol.js";
+import { CLIENT_SCOPES, PAIR_LIMIT, pairId, validPairRequest } from "../sdk/protocol.js";
+import type { ClientScope } from "../sdk/protocol.js";
 
 export async function bounded(stream: AsyncIterable<Buffer>, limit = PAIR_LIMIT) {
   const chunks: Buffer[] = [];
@@ -37,7 +38,8 @@ function handle(grants: Grants, msg: Record<string, unknown>) {
   if (msg.action === "revoke-all" && Object.keys(msg).length === 1) return grants.revokeAll();
   fail("PAIR_INVALID");
 }
-export async function control(home: string, enabled: boolean, apiRoles = false) {
+export async function control(home: string, enabled: boolean,
+                              requestedScopes: readonly ClientScope[] = ["node:read"]) {
   const { dir, path } = paths(home);
   ensurePrivate(dir);
   if (lstatSync(path, { throwIfNoEntry: false })) fail("PAIR_FORBIDDEN");
@@ -64,7 +66,8 @@ export async function control(home: string, enabled: boolean, apiRoles = false) 
     chmodSync(path, 0o600);
     privatePath(path, "socket");
     const anchor = join(homedir(), ".vag-client-state", createHash("sha256").update(home).digest("hex"));
-    grants = new Grants(dir, anchor, !enabled ? [] : apiRoles ? ["node:read", "runs:use", "profiles:api"] : ["node:read"]);
+    const scopes = [...new Set(requestedScopes)].filter((scope): scope is ClientScope => CLIENT_SCOPES.includes(scope));
+    grants = new Grants(dir, anchor, !enabled ? [] : scopes.includes("node:read") ? scopes : ["node:read", ...scopes]);
     return { grants, close: () => new Promise<void>(resolve => {
       server.close(() => resolve());
       for (const socket of sockets) socket.destroy();

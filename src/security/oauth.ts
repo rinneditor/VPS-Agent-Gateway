@@ -50,7 +50,7 @@ export function loginAuthorization(text: string): Authorization | undefined {
 }
 
 export function loginNotActive(): GatewayError {
-  return new GatewayError(409, "LOGIN_NOT_ACTIVE", "No client-proxy login is waiting for a callback for this profile.");
+  return new GatewayError(409, "LOGIN_NOT_ACTIVE", "No active login is waiting for this callback.");
 }
 
 function invalidCallback(): GatewayError {

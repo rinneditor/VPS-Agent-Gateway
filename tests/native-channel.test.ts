@@ -9,7 +9,7 @@ import { nativeFixture } from "./native-fixture.js";
 import { collect } from "./fixtures.js";
 import type { NativeCreate } from "../src/sdk/protocol.js";
 
-test("authenticated single-use upgrade, bidirectional bytes, executor release and isolated files", async t => {
+test("authenticated single-use upgrade, bidirectional bytes, executor release and isolated files", { timeout: 30000 }, async t => {
   const { client, admin, connect, executor, root, other, state, baseUrl, grant } = await nativeFixture(t);
   const lease = await client.prepareNative(executor);
   const second = await connect();
@@ -35,15 +35,18 @@ test("authenticated single-use upgrade, bidirectional bytes, executor release an
   assert.equal(String((await response)[0]), "patch");
   assert.equal(await readFile(join(root, "same.txt"), "utf8"), "executor");
   assert.equal(await readFile(join(other, "same.txt"), "utf8"), "unchanged");
-  // Bound outstanding writes independently of the OS pipe capacity.
-  const payload = Buffer.alloc(128 * 1024, 77);
-  for (let i = 0; i < 16; i++) {
+  // Keep each write below the capacity of Windows' synchronous child pipes.
+  // The same 2 MiB is checked on every platform.
+  const payload = Buffer.alloc(16 * 1024, 77);
+  for (let i = 0; i < 128; i++) {
     let received = 0;
     const echoed = new Promise<void>((resolve, reject) => {
+      const lost = () => reject(new Error("Echo channel closed before the block completed"));
+      channel.once("close", lost);
       const onData = (chunk: Buffer) => {
         received += chunk.length;
         if (received > payload.length || !chunk.equals(Buffer.alloc(chunk.length, 77))) reject(new Error("Invalid echo"));
-        if (received === payload.length) { channel.off("data", onData); resolve(); }
+        if (received === payload.length) { channel.off("data", onData); channel.off("close", lost); resolve(); }
       };
       channel.on("data", onData);
     });

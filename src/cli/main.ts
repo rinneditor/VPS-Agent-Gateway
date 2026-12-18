@@ -1,5 +1,7 @@
 import { clientCommand } from "../security/control.js";
-import { isolatedCodexHost } from "../runners/isolated-codex.js";
+import { isolatedCodexHost, probeCodexRuntime } from "../runners/isolated-codex.js";
+import { isolatedAccounts } from "../runners/isolated-account.js";
+import { isolatedNativeCodex } from "../runners/isolated-native.js";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -123,21 +125,36 @@ async function main(args: string[]): Promise<void> {
   const names = (value?: string) => value?.split(",").map(s => s.trim()).filter(Boolean);
   const targets = names(process.env.VAG_CLIENT_CODEX_API_URLS);
   const workspaces = names(process.env.VAG_CLIENT_WORKSPACES);
+  const profiles = names(process.env.VAG_CLIENT_PROFILES);
   const binary = process.env.VAG_CLIENT_CODEX_BIN;
+  const pairing = process.platform === "linux" && process.env.VAG_CLIENT_PAIRING !== "off";
+  const accountRoles = pairing && process.env.VAG_CLIENT_ACCOUNT_ROLES === "on" && !!profiles?.length;
+  const native = pairing && process.env.VAG_CLIENT_CODEX_NATIVE === "on";
+  const runtime = pairing && binary && (targets?.length || accountRoles || native)
+    ? await probeCodexRuntime(binary).catch(() => undefined) : undefined;
+  if (accountRoles && !runtime) process.stderr.write("Paired accounts disabled. Check Codex and isolation.\n");
   let apiHost;
-  if (binary || targets?.length) {
+  if (pairing && targets?.length) {
     try {
-      if (!binary || !targets?.length || !workspaces?.length) throw new Error();
-      apiHost = await isolatedCodexHost(binary, targets);
+      if (!runtime || (!workspaces?.length && !native)) throw new Error();
+      apiHost = isolatedCodexHost(runtime, targets);
     } catch {
       process.stderr.write("Paired API roles disabled. Check the Codex binary, isolation and allowed resources.\n");
     }
   }
+  const nativeHost = native && runtime ? await isolatedNativeCodex(runtime, accountRoles || !!apiHost,
+    !!workspaces?.length).catch(() => undefined) : undefined;
+  if (native && !nativeHost) process.stderr.write("Native channels disabled. Check Codex, isolation and handshake.\n");
+  const accountHost = accountRoles && runtime
+    ? await isolatedAccounts(runtime, !!workspaces?.length || !!nativeHost) : undefined;
+  if (accountHost && !accountHost.canLogin)
+    process.stderr.write("Paired browser login disabled. Check the isolated login PTY and network mounts.\n");
   const gateway = await startGateway({
-    apiHost,
-    pairing: process.platform === "linux" && process.env.VAG_CLIENT_PAIRING !== "off",
-    visibleProfiles: names(process.env.VAG_CLIENT_PROFILES),
+    nativeHost, apiHost: workspaces?.length || nativeHost ? apiHost : undefined,
+    pairing,
+    visibleProfiles: profiles,
     visibleWorkspaces: workspaces,
+    accountHost,
     token, host: values.host, port, home: values.home, timezone: values.tz,
     guard: {
       pathPolicy,

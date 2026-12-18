@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+import { supportedNativeVersion } from "../sdk/protocol.js";
 import type { Duplex } from "node:stream";
+import type { RelayTarget } from "./api-relay.js";
 import type { NativeCapability, NativeCreate, NativePart, NativeStart, PermissionMode,
   NativeReply, RunStreamEvent } from "../sdk/protocol.js";
 import { GatewayError } from "../security/guard.js";
@@ -23,6 +26,9 @@ export interface BindingProof {
   tools?: string[]; builtinsDisabled?: boolean;
 }
 export interface ManagedNative {
+  /** Only for the Linux host whose app-server needs the real executor for environment/add. */
+  codexControl?: boolean;
+  defaultModel?: string;
   channel: Duplex;
   appServer?: import("./native-codex.js").AppServerSession;
   // The isolated launcher owns creation, containment, interrupt and group reaping.
@@ -43,7 +49,7 @@ export interface NativeHost {
   }>;
   // Never implemented with an unrestricted child_process fallback.
   launch(spec: { cli: "codex" | "claude-code"; part: NativePart; args: string[]; target: NativeTarget;
-    mode: PermissionMode; signal: AbortSignal; leaseId: string }): Promise<ManagedNative>;
+    mode: PermissionMode; signal: AbortSignal; leaseId: string; relay?: RelayTarget }): Promise<ManagedNative>;
 }
 
 export async function capabilities(host: NativeHost, role: boolean): Promise<NativeCapability[]> {
@@ -53,7 +59,7 @@ export async function capabilities(host: NativeHost, role: boolean): Promise<Nat
     for (const remotePart of ["role", "executor"] as const) {
       if (!role && remotePart === "role") continue;
       const probe = await host.probe(vendor.cli, remotePart).catch(() => undefined);
-      const verified = probe?.handshake === true && probe.version === (vendor.cli === "codex" ? "0.178.0" : "2.1.351");
+      const verified = probe?.handshake === true && supportedNativeVersion(vendor.cli, probe.version);
       const isolated = verified && (remotePart !== "role" || probe.controlledHandshake === true) && probe.isolated === true && probe.groupCleanup === true &&
         probe.networkBound === true && probe.workspaceBound === true && (remotePart === "role" || probe.noCredentials === true);
       const permissions = (["plan", "default", "auto"] as const).filter(p =>
@@ -79,6 +85,23 @@ export function nativeArgs(r: NativeCreate): string[] {
 
 export async function verifyNative(child: ManagedNative, r: NativeCreate, target: NativeTarget,
     leaseId: string, signal: AbortSignal, execAuth?: string): Promise<{ env?: CodexEnvironment; tools: readonly string[] }> {
+  let cwd: string | undefined;
+  const connect = async () => {
+    const port = child.loopbackPort;
+    if (!child.rpc || !port || !Number.isInteger(port) || port < 1 || port > 65535 || !execAuth) throw unavailable();
+    await child.rpc("environment/add", { environmentId: leaseId, execServerUrl: "ws://127.0.0.1:" + port,
+      authBearerToken: execAuth, websocketRequestId: leaseId });
+    cwd = (await child.rpc("environment/info", { environmentId: leaseId })).cwd;
+    if (!cwd || !cwd.startsWith("file:///") || r.remotePart !== "role" ||
+        (r.workspaceRootDigest && createHash("sha256").update(cwd).digest("hex") !== r.workspaceRootDigest))
+      throw unavailable("BINDING_CHANGED");
+  };
+  if (child.codexControl) {
+    if (r.cli !== "codex" || r.remotePart !== "role" || !r.workspaceRootDigest ||
+        await child.handshakeOnly?.(leaseId, signal) !== true) throw unavailable("ISOLATION_UNAVAILABLE");
+    signal.throwIfAborted();
+    await connect();
+  }
   const proof = await child.verify();
   if (proof.isolated !== true || proof.exclusive !== true || proof.permissionMode !== r.permissionMode ||
       (r.remotePart === "executor" && proof.accountFree !== true)) throw unavailable("ISOLATION_UNAVAILABLE");
@@ -93,23 +116,22 @@ export async function verifyNative(child: ManagedNative, r: NativeCreate, target
   }
   const tools = Object.freeze([...(proof.tools ?? [])]);
   signal.throwIfAborted();
-  if (r.remotePart === "role" && await child.handshakeOnly?.(leaseId, signal) !== true)
+  if (!child.codexControl && r.remotePart === "role" && await child.handshakeOnly?.(leaseId, signal) !== true)
     throw unavailable("ISOLATION_UNAVAILABLE");
   signal.throwIfAborted();
-  let cwd: string | undefined;
-  if (r.cli === "codex" && r.remotePart === "role") {
-    const port = child.loopbackPort;
-    if (!child.rpc || !port || !Number.isInteger(port) || port < 1 || port > 65535 || !execAuth) throw unavailable();
-    await child.rpc("environment/add", { environmentId: leaseId, execServerUrl: "ws://127.0.0.1:" + port,
-      authBearerToken: execAuth, websocketRequestId: leaseId });
-    cwd = (await child.rpc("environment/info", { environmentId: leaseId })).cwd;
-    if (!cwd || !cwd.startsWith("file:///")) throw unavailable("BINDING_CHANGED");
-  }
+  if (!child.codexControl && r.cli === "codex" && r.remotePart === "role") await connect();
   if (cwd) {
-    const path = decodeURIComponent(new URL(cwd).pathname);
-    const native = /^\/[A-Za-z]:\//.test(path) ? path.slice(1).replaceAll("/", "\\") : path;
+    const native = nativeRoot(cwd);
     if (native !== proof.root) throw unavailable("BINDING_CHANGED");
     return { tools, env: { environmentId: leaseId, cwd: native, runtimeWorkspaceRoots: [native] } };
   }
   return { tools };
+}
+
+export function nativeRoot(uri: string) {
+  const url = new URL(uri);
+  if (!uri.startsWith("file:///") || url.hostname || url.hash || url.search || /%2f|%5c|%00/i.test(uri))
+    throw unavailable("BINDING_CHANGED");
+  const path = decodeURIComponent(url.pathname);
+  return /^\/[A-Za-z]:\//.test(path) ? path.slice(1).replaceAll("/", "\\") : path;
 }

@@ -19,9 +19,8 @@ function text(value: unknown) {
   return value;
 }
 
-export async function codexTurn(session: AppServerSession, input: NativeStart, context: NativeContext,
+export async function prepareCodexThread(session: AppServerSession, input: NativeStart, signal: AbortSignal,
     env: CodexEnvironment, mode: PermissionMode) {
-  const { signal, emit, ask } = context;
   const roots = [env.cwd], environments = [env];
   const approvalPolicy = mode === "auto" ? "never" : "on-request";
   const ready = async () => {
@@ -44,6 +43,14 @@ export async function codexTurn(session: AppServerSession, input: NativeStart, c
     throw new GatewayError(409, "CAPABILITY_UNAVAILABLE", "The thread did not confirm the requested permission mode.");
   const threadId = text(object(thread.thread).id);
   await ready();
+  return { threadId, environments, roots, approvalPolicy, sandbox };
+}
+
+export async function codexTurn(session: AppServerSession, input: NativeStart, context: NativeContext,
+    env: CodexEnvironment, mode: PermissionMode) {
+  const { signal, emit, ask } = context;
+  const { threadId, environments, roots, approvalPolicy, sandbox } = await prepareCodexThread(session, input, signal, env, mode);
+  signal.throwIfAborted();
   const turn = await session.call("turn/start", { threadId, environments, runtimeWorkspaceRoots: roots,
     input: [{ type: "text", text: text(input.message), text_elements: [] }], effort: input.effort,
     approvalPolicy, sandboxPolicy: sandbox });
@@ -56,6 +63,10 @@ export async function codexTurn(session: AppServerSession, input: NativeStart, c
     let success = true;
     for await (const { id, method, params: p } of session.events) {
       signal.throwIfAborted();
+      // Global service notifications can include a null environmentId. Only
+      // turn-related data and server requests take part in the binding check.
+      if (id === undefined && !["turn/completed", "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
+        "item/started", "item/completed", "thread/tokenUsage/updated", "error"].includes(method)) continue;
       if (p.threadId !== undefined && p.threadId !== threadId || p.turnId !== undefined && p.turnId !== turnId ||
           p.environmentId !== undefined && p.environmentId !== env.environmentId) changed();
       if (id !== undefined) {

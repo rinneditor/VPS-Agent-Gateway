@@ -39,10 +39,11 @@ export type LoginContext = {
   emit(event: LoginStreamEvent): void;
 } & (
   | { mode: "remote-browser"; openUrlViaCdp(url: string, signal: AbortSignal): Promise<OAuthCodeRelay | void> }
-  | { mode: "client-proxy"; onAuthUrl(url: string, callback: LoginCallbackSpec, submit: LoginCallbackHandler): void }
+  | { mode: "client-proxy" | "client-browser"; onAuthUrl(url: string, callback: LoginCallbackSpec, submit: LoginCallbackHandler): void }
 );
 
 export interface RunContext {
+  grantId?: string;
   signal: AbortSignal;
   cwd: string;
   sink: RunSink;
@@ -104,9 +105,11 @@ export async function detect(options: RunnerOptions, cli: CliId, bin: string, im
       env: buildCleanChildEnv({ ...options, home: options.probeHome }),
     }, 3500);
     const version = (reply.stdout + "\n" + reply.stderr).match(/\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?\b/)?.[0];
-    return { cli, images, available: reply.code === 0, version: reply.code === 0 ? version ?? null : null };
-  } catch {
-    return { cli, images, available: false, version: null };
+    if (reply.code === 0) return { cli, images, available: true, version: version ?? null };
+    return { cli, images, available: false, version: null, unavailableReason: "probe-failed" };
+  } catch (error) {
+    return { cli, images, available: false, version: null,
+      unavailableReason: (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "not-found" : "probe-failed" };
   }
 }
 
@@ -224,7 +227,7 @@ export async function loginViaPty(opts: RunnerOptions, profile: Profile, ctx: Lo
       if (open || signal.aborted) return;
       pending[channel] = (pending[channel] + chunk).slice(-32768);
       const clean = stripVTControlCharacters(pending[channel]);
-      if (ctx.mode === "client-proxy") {
+      if (ctx.mode !== "remote-browser") {
         for (const [match] of clean.matchAll(/https:\/\/[^\s<>"']+(?=[\s<>"'])/gi)) {
           const url = match.replace(/[)\],.]+$/, "");
           const authorization = loginAuthorization(url);
@@ -239,7 +242,10 @@ export async function loginViaPty(opts: RunnerOptions, profile: Profile, ctx: Lo
             };
             ctx.onAuthUrl(url, authorization.callback, createLoginCallback(authorization, ctx.signal, sendCode,
               () => ptyActive && !signal.aborted));
-          }).catch(() => undefined);
+          }).catch(() => {
+            openError = new GatewayError(502, "CLI_LOGIN_FAILED", "The authorization link could not be verified.");
+            local.abort();
+          });
           return;
         }
         return;

@@ -1164,7 +1164,8 @@ function App() {
                     <div className="row" key={r.cli}>
                       <FolderOpen />
                       <b className="grow">{names[r.cli]}</b>
-                      {r.available ? (r.version ?? "可用") : "未安装"}
+                      {r.available ? (r.version ?? "可用") : r.unavailableReason === "not-found" ? "未找到入口" :
+                        r.unavailableReason === "probe-failed" ? "启动检测失败" : "暂不可用"}
                     </div>
                   ))}
                   <div className="row">

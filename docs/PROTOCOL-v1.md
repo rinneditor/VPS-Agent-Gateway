@@ -10,10 +10,10 @@
 | `GET /v1/profiles` | 空 | `{ profiles: ProfileSummary[] }`，含槽位元数据、占用状态、活跃运行 ID 和缓存状态 |
 | `POST /v1/profiles/{id}` | `{ cli }`，CLI 为 `claude-code`、`codex` 或 `antigravity` | `201`，`ProfileRecord` 含 `id`、`cli`、`createdAt`。同 ID 和 CLI 重试会返回原记录 |
 | `GET /v1/profiles/{id}/auth` | 空 | `ProfileAuthStatus`，状态为 `authenticated`、`unauthenticated`、`expired` 或 `unknown`，可含脱敏 `accountHint`、`updatedAt`、`detail` |
-| `POST /v1/codex-api/models` | `{ baseUrl, apiKey }`，或带已保存槽位的 `profile, instanceId, revision` | `{ models: string[] }`。只访问节点配置的接口根地址，拒绝重定向和 URL 内凭据 |
-| `POST /v1/codex-api/test` | `{ baseUrl, apiKey, model }`，或带槽位绑定 | `{ models: [] }`。只在用户明确点击时发送一条短 Responses 请求 |
-| `POST /v1/codex-api/create` | `{ profile, baseUrl, apiKey, model }` | `201`，返回无密钥的 `ApiSlot` 摘要。重名和不受允许的地址拒绝 |
-| `POST /v1/codex-api/update` | `{ profile, instanceId, revision, baseUrl, model, apiKey? }` | `ApiSlot` 摘要。地址变化必须提供新 Key，成功后生成新 revision |
+| `POST /v1/codex-api/models` | `{ baseUrl?, apiKey }`，或带已保存槽位的 `profile, instanceId, revision` | `{ models: string[] }`。配对客户端只访问获准根地址，拒绝重定向和 URL 内凭据 |
+| `POST /v1/codex-api/test` | `{ baseUrl?, apiKey, model }`，或带槽位绑定 | `{ models: [] }`。只在用户明确点击时发送一条短 Responses 请求 |
+| `POST /v1/codex-api/create` | `{ profile, baseUrl?, apiKey, model }` | `201`，返回无密钥的 `{ models: [], slot: ApiSlot }`。重名和未获准地址拒绝 |
+| `POST /v1/codex-api/update` | `{ profile, instanceId, revision, baseUrl?, model, apiKey? }` | `{ models: [], slot: ApiSlot }`。地址变化必须提供新 Key，成功后生成新 revision |
 | `POST /v1/profiles/{id}/logout` | 空或 `{ clearBrowserCache? }` | `{ status: "logged_out", profileId, clearedBrowserCache }`。清除该槽位的 CLI 凭据 |
 | `DELETE /v1/profiles/{id}` | 空 | `{ status: "deleted", profileId }`。等待该槽位的活跃进程和授权盒退出后清理目录 |
 | `POST /v1/browser/start` | `{ profileId, idleTimeoutSec? }` | `{ status: "running", profileId, width, height, expiresAt }` |
@@ -22,8 +22,8 @@
 | `GET /v1/browser/stream` | 空 | `BrowserStreamEvent` 流，同一时间允许一个观看者 |
 | `POST /v1/browser/input` | `BrowserInputRequest` | `{ ok: true }`，向当前标签派发受控输入 |
 | `POST /v1/browser/tab` | `{ profileId, tabId }` | `{ ok: true }`，激活标签并切换画面 |
-| `POST /v1/profiles/{id}/login` | `{ mode?, clearBrowserCacheOnComplete? }` 或空。默认 `remote-browser`，需先打开同槽位授权盒。`client-proxy` 直接启动 CLI 登录 | `LoginStreamEvent` 流 |
-| `POST /v1/profiles/{id}/login/callback` | `{ callbackUrl }` 或托管回调的 `{ code, state? }` | `{ ok: true }`，回调已递交给活跃的 `client-proxy` 登录进程 |
+| `POST /v1/profiles/{id}/login` | 旧模式为 `{ mode?, clearBrowserCacheOnComplete? }` 或空，默认 `remote-browser`。配对直开用 `{ mode: "client-browser", accountBinding }` | `LoginStreamEvent` 流 |
+| `POST /v1/profiles/{id}/login/callback` | 直开用 `{ loginId, callbackUrl }`。`client-proxy` 沿用 `{ callbackUrl }` 或托管回调的 `{ code, state? }` | `{ ok: true }` 仅代表回调已递交，登录结果以原流终态为准 |
 | `POST /v1/runs` | `RunChatRequest` | `RunStreamEvent` 流 |
 | `GET /v1/runs` | 空 | `{ runs: ActiveRunInfo[] }`，列出当前活跃的运行 |
 | `POST /v1/runs/{runId}/cancel` | 空 | `{ status: "cancelling", runId }`。进程退出并清理后，运行流发出 `aborted` |
@@ -31,7 +31,11 @@
 
 槽位 ID 以字母或数字开头，后续可含下划线和连字符，长度最多 64，且须避开系统保留名。
 
+四个 Codex 接口操作中，`baseUrl` 省略或为空字符串均使用 `CODEX_DEFAULT_API`（`https://api.openai.com/v1`）。配对请求仍须匹配管理员允许的根地址。自定义接口需在每次操作中显式传入原前缀。若目标改变，旧 Key 不能沿用。仅填写 Key 不触发网页登录。
+
 ## 原生 RDP 桌面
+
+`GET /v1/info` 中的 `runners[]` 在 `available=false` 时可附带 `unavailableReason`。`not-found` 表示启动时未找到入口或解释器，`probe-failed` 表示版本探测失败或超时。旧网关省略此字段时，客户端仅显示暂不可用。
 
 `GET /v1/info` 返回 `desktop` 对象。SDK 将 `NodeInfoResponse.desktop` 声明为可选字段，以兼容较早的网关和客户端测试替身。SDK 的 `RDP_PORT` 常量为 `3389`。
 
@@ -90,7 +94,17 @@
 
 ## SSH 转发与登录模式
 
-客户端通过 SSH `-L 127.0.0.1:18000:127.0.0.1:8000` 访问 API，工具桥可在同一连接增加回环 `-R`。两种登录模式都可让 SSH 的 `ProxyCommand` 通过本机 HTTP CONNECT 或 SOCKS5 代理接入 Hysteria2 或 AnyTLS 443 链路。代理服务与 SSH 同机时，在 VPS 的 `/etc/hosts` 配置 `127.0.0.1 vag-ssh.internal`，将代理连接目标设为该名称，让 VPS 上的代理走 IPv4 回环访问 SSH。SSH 使用原别名的已知主机密钥校验身份。
+客户端通过 SSH `-L 127.0.0.1:18000:127.0.0.1:8000` 访问 API，工具桥可在同一连接增加回环 `-R`。SSH 的 `ProxyCommand` 可通过本机 HTTP CONNECT 或 SOCKS5 代理接入 Hysteria2 或 AnyTLS 443 链路。代理服务与 SSH 同机时，在 VPS 的 `/etc/hosts` 配置 `127.0.0.1 vag-ssh.internal`，将代理连接目标设为该名称，让 VPS 上的代理走 IPv4 回环访问 SSH。SSH 使用原别名的已知主机密钥校验身份。
+
+### 配对客户端在本机浏览器打开
+
+仅当配对响应含 `client-browser-login-v1` 时可使用此模式。对名单内的 Codex 槽位，先从 `GET /v1/profiles` 取得当前 `accountBinding`。需要新槽位时先向获准的名称提交 `{cli:"codex"}` 并刷新列表。登录请求必须恰好包含 `mode:"client-browser"` 和绑定，服务令牌不使用该模式。账号已可用时无需重新登录。
+
+远端 CLI 在临时 HOME 内生成链接。VAG 只接受 `https://auth.openai.com/oauth/authorize`、唯一非空 state 与受限的回环 `/auth/callback` 跳转。客户端收到 `auth_url` 后校验链接、槽位和本轮 `loginId`，先在本机绑定对应回环端口和路径，再使用同一链接普通打开、无痕打开或复制。端口冲突时取消本轮，不替换授权链接的跳转地址。此模式无需授权盒、远端浏览器驱动或代理出口比对。
+
+将完整回调 URL 和 `loginId` 交给原节点、原授权、原槽位。地址必须与链接中的 `redirect_uri` 一致，只有一个有效 code 和匹配的 state。请求开始递交后不能再用。回调与授权链接不得记录、持久化或写入工程。断线、撤销或十分钟超时会取消登录。CLI 成功且本轮回调已递交，确认槽位实例及原凭据未变后才替换 `auth.json`。成功后重新读取绑定。访问凭据过期需重新登录。
+
+### Desktop 原有两种模式
 
 `remote-browser` 在 VPS 启动 Chrome，通过 API 传输画面和输入。开启授权盒后调用 `/login`，登录终止时服务端关闭该槽位的授权浏览器。`client-proxy` 在本机启动带独立临时配置的常规 Chrome 或 Edge，由用户操作浏览器。网页出口可复用同一 VPS 的回环代理，也可另起 SSH 连接启用 `-D 127.0.0.1:18080`。两个 SSH 连接可用 `Compression=no` 与 `ControlPath=none` 关闭压缩和复用。
 
@@ -98,7 +112,7 @@ SSH 连接代理与网页登录代理可独立配置。SSH 端口与主机密钥
 
 `validateLocalProxyUrl` 从 `vps-agent-gateway/client` 导出，接受 `http:`、`socks5:`、`socks5h:` 与明确的 `1–65535` 端口。主机限定为 `127.0.0.1` 或 `localhost`，返回值统一使用 `127.0.0.1`。浏览器启动时将 `socks5h:` 写作 `socks5:`。
 
-向浏览器导航 OAuth 之前，客户端必须比较同一个隔离窗口经代理探测到的公网 IPv4 与目标 VPS 直连探测到的公网 IPv4。只有两个有效地址完全相同，才发起 `client-proxy` 并打开登录流返回的 `auth_url`。代理客户端的路由规则需要保证登录站点和探测站点使用同一 VPS。授权 URL 和回调都按敏感数据处理。
+使用 `client-proxy` 时，客户端必须比较同一个隔离窗口经代理探测到的公网 IPv4 与目标 VPS 直连探测到的公网 IPv4。只有两个有效地址完全相同，才发起登录并打开流返回的 `auth_url`。代理客户端的路由规则需要保证登录站点和探测站点使用同一 VPS。授权 URL 和回调都按敏感数据处理。
 
 | `auth_url.callback` | 客户端行为 |
 | --- | --- |
@@ -120,6 +134,7 @@ SSH 连接代理与网页登录代理可独立配置。SSH 端口与主机密钥
 | 字段 | 用途 |
 | --- | --- |
 | `profileId`、`message` | 必填。槽位 ID 与用户消息 |
+| `accountBinding`、`apiBinding` | 标准配对运行按凭据来源提供其一，形如 `{instanceId,revision}`。使用账号列表中的最新绑定，或从 `ApiSlot` 提取两项。不得混用 |
 | `runId` | 可选。需要在收到首个事件前发起取消时由客户端指定。省略时由网关生成 |
 | `sessionId` | 可选或 `null`。传入该槽位前次 `completed` 中的会话标识可继续会话 |
 | `systemPrompt`、`model`、`effort` | 可选或 `null`。Claude 使用原生追加系统提示词，Codex 与 AGY 把指令和用户消息一起写入 stdin |
@@ -163,7 +178,7 @@ data: {"type":"text_delta","delta":"你好"}
 | `aborted` | `runId`、`reason` |
 | `error` | `code`、`message` |
 
-登录流先发出 `waiting`。远端授权盒导航后发出 `browser_opened`，本机隔离窗模式发出 `auth_url`。`auth_url` 只在 `client-proxy` 模式发出，含 `url` 和 `callback`。登录流以 `succeeded`、`failed` 或 `aborted` 结束。登录事件含 `profileId`，成功事件附 `auth`，失败事件附错误码和消息，取消事件附 `reason`。远端登录结束后自动关闭授权盒。
+登录流先发出 `waiting`。远端授权盒导航后发出 `browser_opened`。`client-proxy` 和 `client-browser` 发出含 `url` 和 `callback` 的 `auth_url`，后者另有必需的 `loginId`。登录流以 `succeeded`、`failed` 或 `aborted` 结束。登录事件含 `profileId`，成功事件附 `auth`，失败事件附错误码和消息，取消事件附 `reason`。仅远端授权盒模式在登录结束后关闭授权盒。
 
 `completed`、`aborted` 和 `error` 结束运行流。客户端断开运行或登录 SSE 时，网关中止对应的 CLI 操作。在 POSIX 上，CLI 以独立进程组运行，取消时先发 `SIGTERM`，宽限 3 秒后对仍存活的进程组发 `SIGKILL`。
 
@@ -176,7 +191,7 @@ Codex 将带 `item.id` 的 `item.updated` 文本和推理快照按增长前缀�
 | `CLI_MODEL_UNAVAILABLE` | 请求的模型不可用 |
 | `CLI_SESSION_NOT_FOUND` | 指定会话找不到或无法继续 |
 | `CLI_RUN_FAILED` | CLI 运行失败 |
-| `CLI_UNAVAILABLE` | VPS 缺少所需的 CLI |
+| `CLI_UNAVAILABLE` | 缺少可用的 CLI，或当前隔离环境无法核实账号。状态未知时不能推断凭据已过期 |
 
 运行失败消息使用固定文案。分类所用的 stderr 和失败事件摘要最多保留 8 KiB，随本轮运行释放。
 
@@ -225,6 +240,8 @@ for await (const event of client.run(request, abort.signal)) {
 
 本机隔离窗用 `client.login(id, { mode: "client-proxy" }, signal)` 和 `client.submitLoginCallback(id, { callbackUrl }, signal)`。已有的 `client.login(id, signal)` 仍使用远端授权盒。
 
+配对直开用 `client.login(id, { mode: "client-browser", accountBinding }, signal)`。收到链接并完成本机回环跳转后使用 `client.submitLoginCallback(id, { loginId, callbackUrl }, signal)`，继续读取原登录流直至终态。
+
 `client.listProfiles(signal)`、`client.logout(id, input, signal)` 和 `client.listRuns(signal)` 管理槽位及活跃运行。关闭授权盒可用 `client.stopBrowser(signal, { profileId, clearCache: true })`。原有的 `client.stopBrowser(signal, profileId)` 继续支持。
 
 ## 可选能力与并发控制
@@ -250,7 +267,18 @@ SDK 调用 `client.deleteIdleProfile(id, instanceId, signal)`，条件失败时�
 3. `GET /v1/info` 必须匹配节点 ID、能力 `client-pairing-v1` 及 `clientGrant: {grantId,scopes,expiresAt}` 后再提交。SDK 的 `pairClient` 由宿主提供 SSH 传输、加密暂存和提交回调。断线时用 `resumePairing` 和同一暂存记录恢复。取消可传入 AbortSignal。如果撤销未获成功响应，保留记录待管理员核对。
 4. `DELETE /v1/clients/self` 无请求体，成功返回 `{grantId,state:"revoked"}`。撤销后认证返回 401。普通 401 不能证明已撤销。服务令牌不调用这两个自助接口。
 
-标准用户级安装仅签发 `node:read`，允许读取 info、profiles 和 workspaces 中的授权摘要。未列入名单的资源不可见。嵌入式宿主提供独立隔离的运行器及资源名单后，`runs:use` 可在已有槽位发起新任务，仅能列出和取消自身任务，不接受外部会话 ID。明确配置了受隔离的 Codex、允许的接口根地址和工程名单，并申请 `profiles:api` 后，配对客户端才能管理自己的 Codex API 槽位和发起 `vps-workspace` 运行。此路径只接受 `plan` 或 `auto`，不开放浏览器、OAuth、原生通道或本机工具桥。提供隔离浏览器并显式授权 `profiles:manage` 后才能操作允许的槽位登录、状态、登出、按实例空闲删除和本人浏览器。其他路由默认拒绝。标准 Linux 用户服务不签发 `native:use`。
+标准 Linux 服务默认只签发 `node:read`。申请范围与节点策略取交集。只读客户端可查看允许的节点、槽位和工程摘要，`runners: []` 仅表示没有披露可用运行器。按 `GET /v1/info` 返回的能力决定入口。
+
+| 能力 | 标准服务的范围与资源 |
+| --- | --- |
+| `codex-account-roles-v1` | `node:read + runs:use`，名单内已授权的 Codex 账号。允许查状态和运行，不要求登录管理权 |
+| `client-browser-login-v1` | `node:read + profiles:manage`，名单内的 Codex 新建、状态、登录和回调。不能操作 Desktop 浏览器、剪贴板、账号登出或删除 |
+| `codex-api-roles-v1` | 配对时须有 `node:read + runs:use + profiles:api`。仅对创建该接口槽位的授权返回 `api` 摘要并允许管理。按实例和修订空闲删除时提交 `{instanceId,revision}` |
+| `native-channels-v1` | `node:read + native:use`，另按方向核对获准角色或工程。只能使用已协商的适配器 |
+
+账号槽位在有使用权或登录权时返回 `accountBinding`。实例或凭据版本改变后，旧请求返回 `BINDING_CHANGED`，接口角色的旧修订返回 `API_CHANGED`。标准配对的 `POST /v1/runs` 只接受名单内 `vps-workspace`、显式 `plan` 或 `auto`，仅能列出和取消本授权的运行。同节点续聊只接收服务此前签发的会话句柄，复核授权归属、实例、凭据代次与工程目录身份。未知或不匹配的句柄返回 `CLI_SESSION_NOT_FOUND`。不接收本机工具桥。
+
+旧嵌入宿主仍可显式注入独立运行器、浏览器驱动和资源策略，按原授权操作本人的隔离浏览器和获准槽位。此类管理能力不会因开启标准服务的浏览器直开而启用。
 
 SSH 失败非零退出，返回 `{version:1,requestId,error:{code,retryAfterSec?}}`。无法解析请求标识时为空字符串。重复待激活请求返回 PAIR_PENDING，等待过期或由管理员撤销后使用新请求。PAIR_RATE_LIMIT 按提示等待。PAIR_UNSUPPORTED 可由用户选择手动方式。PAIR_DISABLED、PAIR_FORBIDDEN 不自动重试或提权。PAIR_EXPIRED、PAIR_NODE_CHANGED 需重新核验。PAIR_INVALID 和 PAIR_STORAGE 分别表示消息或存储异常。HTTP 401、403、429 分别表示无效凭据、权限不足、限流，429 遵循 Retry-After。网关错误不改变角色登录态。
 
@@ -264,11 +292,13 @@ SSH 失败非零退出，返回 `{version:1,requestId,error:{code,retryAfterSec?
 
 ## 原生 CLI 分离通道
 
-此扩展用于受信任的嵌入式宿主，协议仍为 1.0。标准安装未配置进程沙箱和隔离宿主，不会声明此能力。只安装 CLI 或升级 SDK 不会启用执行权限。服务令牌沿用原有接口。客户端必须持有 node:read、native:use，远端角色另需 runs:use。节点和资源名单均由服务端核对。现有 runs 不自动切换到新通道。
+此扩展保持协议 1.0。标准 Linux 服务仅在显式配置且隔离、握手、权限和进程回收探测通过后开放 Codex。受信任的嵌入宿主仍可提供独立适配器。只安装 CLI 或升级 SDK 不会启用执行权限。服务令牌沿用原接口。配对客户端须有 `node:read`、`native:use`，远端角色另需 `runs:use` 和相应凭据权限。现有 `runs` 不自动切换到新通道。
 
 ### 协商与控制
 
-先检查 GET /v1/info 的 capabilities 是否包含 native-channels-v1。SDK 的 nativeCapabilities() 会执行此检查。GET /v1/native/capabilities 返回 version、nodeId、每次启动重新生成的 bootId 和 adapters。适配器按 cli、remotePart、transport、cliVersion、permissions、features 分开报告 available 和不可用原因。negotiateNative() 只匹配一端 role、一端 executor、相同版本和传输、共同权限、workspace-bound 和 cancel。当前验证版本为 Codex 0.178.0 和 Claude Code 2.1.351。版本、隔离或握手不匹配时停止。
+先检查 `GET /v1/info` 的 `capabilities` 是否包含 `native-channels-v1`。SDK 的 `nativeCapabilities()` 会执行此检查。`GET /v1/native/capabilities` 返回 version、nodeId、每次启动重新生成的 bootId 和 adapters。适配器按 cli、remotePart、transport、cliVersion、permissions、features 分开报告 available 和不可用原因。`negotiateNative()` 只匹配一端 role、一端 executor、相同版本和传输、共同权限、workspace-bound 和 cancel。Codex 版本允许 0.177.4 和 0.178.0，两端必须相同。Claude Code 2.1.351 仅保留嵌入宿主适配。未知版本、缺失能力或握手不匹配时停止。
+
+标准 Codex 角色方向返回 `workspace-root-sha256` 和当前授权可用的 `account-revision`、`api-revision`。执行器方向返回 `workspace-mount-v1`。客户端须按所选凭据来源和工程方向核对这些特性。某一方向可用不代表另一方向可用。
 
 | SDK 方法 | HTTP | 约束 |
 | --- | --- | --- |
@@ -283,9 +313,10 @@ SSH 失败非零退出，返回 `{version:1,requestId,error:{code,retryAfterSec?
 
 创建请求为 NativeCreate，公共字段包括 version 为 1、nodeId、bootId、runId、bindingId、cli、remotePart、transport、permissionMode 和 timeoutSec（1–3600）。仅支持协商通过的 plan、default、auto。runId 使用随机 UUID，bindingId 为不含路径或账号的绑定标识。
 
-- role 追加 profileId、profileInstanceId 和本机工程的 workspaceKey。启动提交 message、可选 model、effort、systemPrompt。Codex 另需独立的 execAuth，使用 32 随机字节的 base64url 表示。无可信历史映射时不接收 sessionId；当前不声明图片能力。
-- executor 追加 vpsWorkspace，首次返回 workspaceKey，后续由客户端保存并以 expectedWorkspaceKey 回传。Codex 创建时仅提交 execAuthDigest，取上述令牌字符串的 SHA-256 小写十六进制。启动仅接受空对象。收到 ready 并核对工程环境后才可启动本机角色。
-- Codex 使用 codex-exec-ws。角色通过 environment/add、environment/info 和独立的工作根校验绑定本轮环境。Claude Code 使用 claude-mcp-stdio，仅开放协商范围内的 MCP 工具。工程端不传入槽位 HOME。没有经核验的隔离启动器时不启动官方进程。
+- `role` 追加 `profileId`、`profileInstanceId` 和本机工程的 `workspaceKey`。标准 Codex 还需 `workspaceRootDigest` 和对应的 `accountRevision` 或 `apiRevision`，两种修订不能混用。账号修订取自 `accountBinding.revision`，接口修订取自 `api.revision`。角色端复核实例、凭据状态、授权归属和接口目标。启动提交 `message`、可选 `model / effort / systemPrompt`。Codex 另需独立的 `execAuth`，用 32 随机字节的 base64url 表示。当前原生轮次为临时线程，不接收 `sessionId` 或图片。
+- `workspaceRootDigest` 是工程端预期的 `environment/info.cwd` 原始 file URI 按 UTF-8 计算的 SHA-256 小写十六进制。应在客户端独立核对唯一授权根并按工程端的 URI 表示生成摘要，不能先转系统路径、解码百分号或随意增删尾斜线。它与工程身份 `workspaceKey` 分开校验，不能替代工程端的访问控制。
+- `executor` 追加 `vpsWorkspace`，首次返回 `workspaceKey`，后续由客户端保存并以 `expectedWorkspaceKey` 回传。Codex 创建时仅提交 `execAuthDigest`，取上述令牌字符串的 SHA-256 小写十六进制。启动仅接受空对象。标准服务将目标工程挂载为 `/workspace`，本机角色应验证 `file:///workspace`。收到 `ready` 并核对工程环境后才可提交本机角色的消息。
+- Codex 使用 `codex-exec-ws`。角色通过 `environment/add`、`environment/info` 和独立的工作根校验绑定本轮环境。Claude Code 使用 `claude-mcp-stdio`，仅开放协商范围内的 MCP 工具。工程端不传入槽位 HOME。没有经核验的隔离启动器时不启动官方进程。
 
 ### 状态和失败处理
 
@@ -295,7 +326,9 @@ NativeLease 含 nodeId、bootId、runId、bindingId、workspaceKey、leaseId、e
 
 ### 执行前核验与回收
 
-attached 只表示已认证并锁定连接。ready 之前的普通字节直接终止通道，不缓存重发。受控角色宿主必须显式提供 controlledHandshake 与绑定本轮 leaseId 的 handshakeOnly，独立完成控制握手。进程归属、隔离、账号、读写根、授权、有效期和资源身份全部复核后才开放转发。Codex 的 permissions 只公布与宿主逐档实测 verifiedPermissions 的交集。工作根变化返回 BINDING_CHANGED，沙箱或审批策略不匹配返回 CAPABILITY_UNAVAILABLE。
+`attached` 只表示已认证并锁定连接。受控角色宿主须提供 `controlledHandshake` 和绑定本轮 leaseId 的 `handshakeOnly`。标准 Codex 角色预检期间只允许本轮 WebSocket 鉴权、`initialize`、`initialized`、`environment/info` 和匹配回执。提前到达的工具数据、错误顺序、超限帧及未完成的握手会终止通道，不缓存重发。复核进程隔离、凭据、工程、授权和有效期后才开放转发。模型消息在 `thread/start` 确认唯一工作根、可写范围、网络和审批策略后提交。角色进程只连接本轮执行通道和受控 Responses 转发，执行器不接收模型凭据。
+
+Codex 的 `permissions` 只公布与宿主逐档实测 `verifiedPermissions` 的交集。工作根变化返回 `BINDING_CHANGED`，沙箱或审批策略不匹配返回 `CAPABILITY_UNAVAILABLE`。受支持版本已在本机 Linux 隔离环境用官方 CLI 与模拟模型进行双向验证。真实 OAuth、SSH 跨系统路径与客户端工程隔离仍需单独验收。
 
 Claude 的工具范围取权限档、不可变宿主证明和本轮 MCP 发现结果的交集。分页完成前暂停调用，重新发现只能缩小权限，来源重启须重新建立租约。普通 v1 工作区运行与原生工程租约通过规范路径段及目录身份共同排斥父子目录和同一目录，独立兄弟工程可以并行。
 

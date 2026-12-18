@@ -1,6 +1,6 @@
 # VAG 服务端与插件接入
 
-VAG 为 CoWork 等桌面 Agent 插件提供回环 HTTP/SSE 接口。插件通过 SSH 控制 VPS 上的 Claude Code、Codex 和 Antigravity（`agy`），可选择远端授权盒或本机隔离窗口完成 OAuth，也可把工具调用交给桌面端 MCP 桥。服务使用 TypeScript 和 Node.js 22，生产 JavaScript 依赖为零。
+VAG 为 CoWork 等桌面 Agent 插件提供回环 HTTP/SSE 接口。服务管理配对、凭据隔离、远端进程和转发，文件与命令由官方 CLI 执行。服务使用 TypeScript 和 Node.js 22，生产 JavaScript 依赖为零。桌面插件可直接接入 Linux 服务，无需 VAG Desktop。配对后的 Codex 账号、API Key 角色和双向执行见[客户端配对](#ssh-客户端配对)与[原生通道](#原生-cli-通道的启用条件)。
 
 ```text
 桌面插件 ── SSH -L ──► VAG API :8000 ──► 每个 profile 的原生 CLI
@@ -8,7 +8,7 @@ VAG 为 CoWork 等桌面 Agent 插件提供回环 HTTP/SSE 接口。插件通过
 桌面 MCP ◄── SSH -R ◄── 每轮 CLI 读取 VPS 的 127.0.0.1:19000–19999
 ```
 
-每个槽位有独立的凭据 HOME、Chrome 数据目录、临时目录和默认工作目录。远端登录成功后默认清除 Chrome 缓存，CLI 登录凭据继续保存在槽位 HOME 中。临时配置和附件随操作清理，服务重启时回收残留的运行目录。选择 `vps-workspace` 时，工作目录来自 `~/.vag/workspaces/`，可通过 `permissionMode` 选择 `plan`、`default` 或 `auto`。原生 CLI 以运行 VAG 的系统账户权限执行。
+每个槽位有独立的凭据 HOME、Chrome 数据目录、临时目录和默认工作目录。远端授权盒登录成功后默认清除 Chrome 缓存，CLI 登录凭据继续保存在槽位 HOME 中。临时配置和附件随操作清理，服务重启时回收残留的运行目录。旧服务令牌路径以运行 VAG 的系统账户权限执行，选择 `vps-workspace` 时使用 `~/.vag/workspaces/` 下的目录。标准配对的 Codex 运行另有隔离与工程限制。
 
 ## 本地构建与验证
 
@@ -82,7 +82,7 @@ ssh -N -o ExitOnForwardFailure=yes -o Compression=no -o ControlPath=none \
   user@your-vps
 ```
 
-两种登录模式都可用回环代理加速 SSH。将本机 HTTP CONNECT 或 SOCKS5 代理配置为 `ProxyCommand`，由代理服务器连接 VPS 的 SSH 端口。回环代理前端可以是 Clash 提供的 Hysteria2 或 AnyTLS 443 节点。代理服务与 SSH 同在一台 VPS 时，在该 VPS 的 `/etc/hosts` 添加 `127.0.0.1 vag-ssh.internal`，把 SSH 连接目标设为 `vag-ssh.internal`，由 VPS 上的代理解析并连接 IPv4 回环端口。SSH 使用原别名的已知主机密钥校验身份。
+Desktop 的两种登录模式都可用回环代理加速 SSH。将本机 HTTP CONNECT 或 SOCKS5 代理配置为 `ProxyCommand`，由代理服务器连接 VPS 的 SSH 端口。回环代理前端可以是 Clash 提供的 Hysteria2 或 AnyTLS 443 节点。代理服务与 SSH 同在一台 VPS 时，在该 VPS 的 `/etc/hosts` 添加 `127.0.0.1 vag-ssh.internal`，把 SSH 连接目标设为 `vag-ssh.internal`，由 VPS 上的代理解析并连接 IPv4 回环端口。SSH 使用原别名的已知主机密钥校验身份。
 
 `remote-browser` 在 VPS 启动 Chrome，通过 SSH 转发授权画面、输入和标签状态。画布内 `Ctrl+V` 把本机文本送到远端。远端网页复制的短文本可由客户端主动读取，登录终止后关闭远端浏览器。
 
@@ -117,18 +117,33 @@ AGY 的两种登录模式都启动 `agy acp --login`。远端模式优先自动�
 
 Linux 用户级服务默认提供配对。升级时保留原来的数据目录、env 和槽位，重启用户服务即可。旧客户端仍可使用服务令牌。首次配对需要用户核对 SSH 主机指纹、登录账号和申请范围。可配对的 SSH 账号本身拥有服务所有者权限，请只向可信设备开放该账号。仅转发 HTTP 端口不能签发凭据。
 
-客户端应按 [配对协议](PROTOCOL-v1.md#ssh-客户端配对) 调用 SDK。配对命令只供程序使用，直接在终端运行会把一次性响应写到终端。不要把响应重定向到日志、聊天或普通配置文件。标准安装只签发 `node:read`，不允许启动与服务同 UID 的工程进程。需要可见的摘要时，在 `~/.vag/env` 配置以下变量并重启服务。示例名称请替换为实际名称。
+客户端应按 [配对协议](PROTOCOL-v1.md#ssh-客户端配对) 调用 SDK。配对命令只供程序使用，直接在终端运行会把一次性响应写到终端。不要把响应重定向到日志、聊天或普通配置文件。默认只签发 `node:read`。下例列出可选的服务端策略。在服务用户的 `~/.vag/env` 中只保留需要的项，替换示例名称、路径和地址，修改后重启用户服务。仅读取摘要时只需填写资源名单。
 
 ```ini
 VAG_CLIENT_PROFILES=work,personal
 VAG_CLIENT_WORKSPACES=demo
-VAG_CLIENT_CODEX_BIN=/home/agent/.local/bin/codex-real
-VAG_CLIENT_CODEX_API_URLS=http://127.0.0.1:57978/v1
+VAG_CLIENT_CODEX_BIN=/opt/codex/bin/codex
+VAG_CLIENT_ACCOUNT_ROLES=on
+VAG_CLIENT_CODEX_API_URLS=https://api.openai.com/v1,http://127.0.0.1:57978/v1
+VAG_CLIENT_CODEX_NATIVE=on
 ```
 
-默认两份名单均为空。名单按名称精确匹配，对该实例的所有只读客户端生效。设置 `VAG_CLIENT_PAIRING=off` 并重启会暂停新配对和已有客户端鉴权，保留所有者的本机管理命令。重新打开前如需永久失效，请先撤销。操作不登出模型账号，也不轮换服务令牌。
+默认两份名单均为空。名单按名称精确匹配，对该实例的所有配对客户端生效。设置 `VAG_CLIENT_PAIRING=off` 并重启会暂停新配对和已有客户端鉴权，保留所有者的本机管理命令。重新打开前如需永久失效，请先撤销。操作不登出模型账号，也不轮换服务令牌。
 
-`VAG_CLIENT_CODEX_BIN`、`VAG_CLIENT_CODEX_API_URLS` 与 `VAG_CLIENT_WORKSPACES` 必须同时配置，且只在 Linux 上启用配对客户端的 Codex 自定义接口角色。服务启动时会验证原生 Codex 可执行文件、隔离环境、允许的接口根地址和工程名单，任一项失败就不声明 `codex-api-roles-v1`。地址按逗号分隔，只接受 HTTPS 或明确的本机 HTTP 回环地址。密钥由客户端临时提交给对应槽位，VAG 只在主机内保存，接口摘要和错误不返回密钥。配对客户端须同时持有 `node:read`、`runs:use`、`profiles:api`，角色运行使用 `vps-workspace`，权限仅允许 `plan` 或 `auto`。
+签发范围取节点策略与客户端申请的交集。启用新能力不会给已有授权追加权限。收紧策略后，含已禁用范围的旧授权无法继续鉴权。客户端先检查 `GET /v1/info` 的实际能力，再按需操作。
+
+| 能力 | 除 `node:read` 外所需范围 | 启用条件和行为 |
+| --- | --- | --- |
+| `codex-account-roles-v1` | `runs:use` | 开启账号角色，配置槽位名单和可用执行方向。使用已授权账号，凭据保存在远端 |
+| `client-browser-login-v1` | `profiles:manage` | 开启账号角色并通过登录环境探测。仅在名单内创建 Codex 槽位或重登，返回官方链接，不授予授权盒、剪贴板、账号登出或删除权限 |
+| `codex-api-roles-v1` | `runs:use`、`profiles:api` | 配置接口根地址及可用执行方向。只管理当前授权创建的接口角色，重新配对不会转移槽位 |
+| `native-channels-v1` | `native:use` | 显式开启并通过原生握手。远端角色还需要相应的账号或接口权限，远端执行器只需获准工程 |
+
+`VAG_CLIENT_CODEX_BIN` 必须指向管理员选定的 Linux 原生 ELF，可用指向该文件的软链接。文件须归服务用户或 root 所有且不可由组或其他用户写入。不要填写 Clash 脚本、npm 的 `codex.js` 或指向脚本的 `codex-real`。普通 CLI 探测继续识别已支持的包装入口。隔离运行还需要可用的 Linux 用户命名空间、`/usr/bin/bwrap` 和 `/usr/bin/node`。CLI 文件或链接目标更换后应重启服务重新探测。探测失败不回退到普通运行器。
+
+已有账号无需登录管理权限。首登或重登另需 `/usr/bin/script`、系统证书与解析配置，且远端可访问登录服务。配对客户端用 `client-browser` 获取本轮链接并在本机准备回环监听，普通打开、无痕打开和复制共用该链接。回调通过原授权交回 VAG，CLI 在独立临时目录完成登录并验证成功后才替换目标槽位凭据。访问凭据过期需重新登录。此模式不使用 Desktop、远端授权盒或代理出口一致性检查。Desktop 的 `client-proxy` 仍需原有出口校验。
+
+接口根地址以逗号分隔，只接受 HTTPS 或明确的本机 HTTP 回环地址。留空的 Codex API 地址按 `https://api.openai.com/v1` 处理，仍须明确列入允许名单。Cockpit 等兼容服务只填前缀，地址从角色所在节点解析。换址须重填 Key。服务不回传密钥。同节点运行只允许名单内的 `vps-workspace` 和 `plan` 或 `auto`。仅使用远端角色操作客户端工程时可以省略远端工程名单，须通过原生角色方向探测。
 
 ```sh
 node ~/.vag/bin/vag.mjs client list
@@ -146,15 +161,26 @@ node ~/.vag/bin/vag.mjs client revoke-all
 
 ## 原生 CLI 通道的启用条件
 
-标准用户服务没有独立工程沙箱，默认不签发 native:use。不要通过放宽目录权限、共用服务账号或手动修改授权库来打开通道。原有 local-bridge、vps-workspace 和管理令牌继续可用。
+标准 Linux 服务默认关闭原生通道。设置 `VAG_CLIENT_CODEX_NATIVE=on` 后，服务在临时空工程使用官方 `app-server` 和 `exec-server` 实测隔离、内层用户映射、环境握手、权限档和进程回收，不发送模型消息。只有通过的方向和权限档可用。当前支持双方同为 Codex 0.177.4 或双方同为 0.178.0。旧服务令牌、`local-bridge` 和同节点运行保持可用。
 
-嵌入宿主可通过 startGateway 注入独立的 NativeHost、客户端授权库和资源名单。宿主负责校验已安装版本、官方协议握手、只允许本轮管道或私有回环端点、无账号工程身份、路径及网络边界、权限档和进程组回收。Claude 角色还需只注册本轮受控的 MCP 来源，禁用其他工具来源。只有全部条件得到验证后才能声明对应的能力。当前仓库提供协议、生命周期和适配层，以及测试宿主，不提供生产沙箱实现。
+远端角色使用独立会话进程和私有模型转发，本机执行器由客户端启动并核对工程。远端执行器只挂载名单中的目标工程到 `/workspace`，不接收模型凭据。两个方向都由客户端经 SSH 正向隧道主动接入。客户端负责另一端的隔离、审批和回收。嵌入宿主仍可通过 `startGateway` 注入独立的 `NativeHost`。Claude 的嵌入适配器仍需独立的工具来源与隔离证明，标准服务只提供 Codex。
 
-根包构建后可在安装相应 CLI 的开发机上单独运行 node tests/native-codex-smoke.mjs 和 node tests/native-claude-smoke.mjs。它们使用临时 HOME，验证官方握手，不发送模型请求。操作顺序见 [原生通道协议](PROTOCOL-v1.md#原生-cli-分离通道)。
+根包构建后可单独运行 `node tests/native-codex-smoke.mjs` 和 `node tests/native-claude-smoke.mjs`。它们使用临时 HOME 验证官方握手，不发送模型请求。操作顺序见[原生通道协议](PROTOCOL-v1.md#原生-cli-分离通道)。
 
-## 审查修复计划
+完整的 Codex 本机验证应在隔离的 Linux 测试环境运行。使用独立临时目录、允许回环的断网环境和两端相同版本的官方二进制。测试用合成凭据、真实 CLI 进程、临时工程和回环模拟 Responses。可选的 `VAG_TEST_OFFLINE_LOGIN=1` 只在断网环境启用，用于验证获取授权链接后取消，不打开浏览器。
 
-以下两篇均待实施，按顺序完成。已开放的能力仍以 [v1 协议](PROTOCOL-v1.md) 和实际节点返回为准。
+```sh
+export VAG_TEST_CODEX_BIN=/opt/codex/bin/codex
+node tests/linux-pairing.mjs
+node tests/linux-api-roles.mjs
+node tests/linux-native-roles.mjs
+```
+
+## 实施与验收记录
+
+以下为本地工作区的验证状态。VAG 18 和 19 的审查修复已完成本机回归。已部署节点请按 [v1 协议](PROTOCOL-v1.md) 查询能力，版本号本身不能证明某项已启用。
 
 1. [VAG 18 审查修复 · 配对提交失败与授权回收](reviews/18_SSH_CLIENT_PAIRING_FIXES.md)覆盖本地提交回滚、结果不明和撤销回执丢失。
 2. [VAG 19 审查修复 · 执行前核验、工具权限与租约回收](reviews/19_NATIVE_CLI_CHANNEL_FIXES.md)覆盖通道放行顺序、Claude 工具范围、清理迟到、工程互斥与 Codex 权限验证。
+3. VAG 20 已覆盖同节点 Codex 接口角色，VAG 21 保留普通 CLI 的包装入口识别。两篇均已做本机回归。
+4. VAG 22 补齐标准 Linux 服务的 Codex 账号、客户端浏览器登录和双向原生通道。两版官方 CLI 均在 WSL 使用合成凭据与回环模拟模型通过双向命令验证。真实 OAuth、跨系统 SSH 和 CW 接入待单独验收。
