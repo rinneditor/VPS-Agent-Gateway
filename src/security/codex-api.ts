@@ -1,24 +1,31 @@
 import { GatewayError } from "./guard.js";
 import type { CodexApi } from "../sdk/protocol.js";
 
-const modelId = /^[a-zA-Z0-9][a-zA-Z0-9._:/+@-]{0,199}$/;
+export const modelId = /^[a-zA-Z0-9][a-zA-Z0-9._:/+@-]{0,199}$/;
 function invalid(): never {
   throw new GatewayError(400, "API_CONFIG", "Invalid API endpoint, key or model.");
 }
 
-export function parseApi(value: unknown, requireModel = true): CodexApi {
-  if (!value || typeof value !== "object") invalid();
-  const { baseUrl, apiKey, model } = value as Partial<CodexApi>;
-  if (typeof baseUrl !== "string" || baseUrl.length > 1024 || /[\s?#\\]/.test(baseUrl) ||
-      typeof apiKey !== "string" || !/^[!-~]{1,4096}$/.test(apiKey) ||
-      (requireModel && (typeof model !== "string" || !modelId.test(model)))) invalid();
+export function apiBase(baseUrl: unknown): string {
+  if (typeof baseUrl !== "string" || baseUrl.length > 1024 || /[\s?#\\\x00-\x1f\x7f]/.test(baseUrl) ||
+      !/^https?:\/\/[^/@]+(?:\/|$)/i.test(baseUrl)) invalid();
   const url = URL.parse(baseUrl);
   if (!url || url.username || url.password ||
       (url.protocol !== "https:" && !(url.protocol === "http:" &&
         ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) invalid();
   if (url.hostname === "localhost") url.hostname = "127.0.0.1";
   const base = url.href.replace(/\/+$/, "");
-  if (/\/(chat\/completions|responses|models)$/i.test(base)) invalid();
+  if (/\/(chat\/completions|responses|models)$/i.test(base) || /%(?:00|2f|5c)/i.test(base)) invalid();
+  return base;
+}
+
+export function parseApi(value: unknown, requireModel = true): CodexApi {
+  if (!value || typeof value !== "object") invalid();
+  const { baseUrl, apiKey, model } = value as Partial<CodexApi>;
+  const base = apiBase(baseUrl);
+  if (typeof apiKey !== "string" || !/^[!-~]{1,4096}$/.test(apiKey) ||
+      (requireModel && (typeof model !== "string" || !modelId.test(model))) ||
+      (apiKey.length >= 8 && (base.includes(apiKey) || (typeof model === "string" && model.includes(apiKey))))) invalid();
   return { baseUrl: base, apiKey, model: requireModel ? model! : "" };
 }
 

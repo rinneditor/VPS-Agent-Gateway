@@ -907,3 +907,21 @@ test("Codex API profiles use the gateway for models and Responses and isolate th
   await assert.rejects(readFile(join(profile.home, ".codex", "vag-api.json")), { code: "ENOENT" });
   assert.equal((await client.listProfiles()).profiles[0]?.apiModel, undefined);
 });
+
+test("B4 a v1 workspace writer blocks native ancestors and descendants until v1 completion", async t => {
+  const { nativeFixture } = await import("./native-fixture.js");
+  const { admin, state, executor, root, client } = await nativeFixture(t);
+  await mkdir(join(root, "child"));
+  for (const [workspace, overlapping] of [["project", "project/child"], ["project/child", "project"]] as const) {
+    const gate = deferred();
+    state.holdLegacy = gate.promise;
+    const stream = admin.run({ profileId: "alice", message: "mock", workspaceMode: "vps-workspace",
+      vpsWorkspace: workspace })[Symbol.asyncIterator]();
+    try {
+      assert.equal((await stream.next()).value.type, "started");
+      await assert.rejects(client.prepareNative({ ...executor, vpsWorkspace: overlapping }), { code: "WORKSPACE_BUSY" });
+    } finally { gate.resolve(); }
+    await stream.next();
+  }
+  assert.equal((await client.prepareNative(executor)).state, "prepared");
+});

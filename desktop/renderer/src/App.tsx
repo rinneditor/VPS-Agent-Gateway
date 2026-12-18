@@ -45,6 +45,7 @@ import type { ProfileSummary } from "vps-agent-gateway/protocol";
 import { GenerateKey, type KeyRequest } from "./GenerateKey";
 import { ProfileFields } from "./ProfileFields";
 import { UpdateDialog } from "./UpdateDialog";
+import { ConnectionPanel } from "./ConnectionPanel";
 import { NodeUpdates } from "./NodeUpdates";
 import { Initialize } from "./Initialize";
 import { WindowBar } from "./WindowBar";
@@ -78,6 +79,10 @@ const errors: Record<string, string> = {
   API_MODELS: "无法获取模型列表，请检查地址或手动填写模型。",
   API_RESPONSES: "未收到完整的 Responses 流，请检查模型、地址与服务兼容性。",
   API_CONFIGURED: "该槽位已配置 API，无需网页登录。",
+  CLI_INSTALL: "安装未完成，请检查节点网络、磁盘和用户目录权限。",
+  CLI_NPM: "节点缺少 npm，请先安装 Node.js 和 npm。",
+  CLI_EXTERNAL: "此安装需要由原管理工具维护，请使用普通 SSH 用户。",
+  CLI_CHANGED: "版本或安装路径已变化，请重新检查。",
   GATEWAY_MISSING: "网关未安装或未运行，请先检查节点初始化状态。",
   GATEWAY_BUSY: "有任务或授权会话正在运行，请结束后再更新。",
   GATEWAY_RESTORED: "新版验证失败，已恢复并验证旧版。",
@@ -450,6 +455,7 @@ function App() {
     [saving, setSaving] = useState(false),
     [now, clock] = useState(Date.now());
   const [keyRequest, setKeyRequest] = useState<KeyRequest>();
+  const [connectionId, setConnectionId] = useState("");
   const [updatesId, setUpdatesId] = useState("");
   const updatingNode = nodes.find(n => n.config.id === updatesId);
   const [init, setInit] = useState<{ id: string; auto: boolean }>();
@@ -769,6 +775,9 @@ function App() {
                 disabled={!!rdp || view.state === "connecting" || view.state === "retry"}
                 onClick={() => setUpdatesId(node.id)}>
                 <Download /><span>节点更新</span>
+              </button>
+              <button className="icon" title="连接信息 · 复制令牌或导入 CoWork" aria-label="连接信息" onClick={() => setConnectionId(node.id)}>
+                <Cable />
               </button>
               <button className="icon" title="刷新节点" onClick={() => call("refresh")}>
                 <RefreshCw />
@@ -1180,6 +1189,7 @@ function App() {
           </footer>
         </main>
       )}
+      {connectionId && node?.id === connectionId && <ConnectionPanel key={node.id} node={node} errors={errors} close={() => setConnectionId("")} />}
       {modal && (
         <div className="mask" inert={!!keyRequest}>
           <form

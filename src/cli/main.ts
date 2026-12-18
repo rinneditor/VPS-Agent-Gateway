@@ -1,3 +1,5 @@
+import { clientCommand } from "../security/control.js";
+import { isolatedCodexHost } from "../runners/isolated-codex.js";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,6 +15,7 @@ import { rotateToken } from "./token.js";
 const HELP = [
   "Usage",
   "  vag serve [--host 127.0.0.1] [--port 8000] [--home ~/.vag] [--tz <IANA>] [--token-file <path>]",
+  "  vag client pair --stdio | list | revoke <grantId> | revoke-all",
   "  vag doctor [--home ~/.vag]",
   "  vag token rotate [--home ~/.vag] [--env-file <path>]",
   "  vag desktop status [--json]",
@@ -74,6 +77,7 @@ async function main(args: string[]): Promise<void> {
   if (Number(process.versions.node.split(".")[0]) < 22) {
     throw new GatewayError(400, "NODE_VERSION", "Node.js 22 or later is required.");
   }
+  if (command === "client") return clientCommand(rest);
   if (command === "desktop") { await desktop(rest); return; }
   if (command === "doctor") {
     const { values } = parseArgs({ args: rest, options: common });
@@ -116,7 +120,25 @@ async function main(args: string[]): Promise<void> {
     throw new GatewayError(400, "INVALID_GUARD", "VAG_LOCAL_PATH_POLICY must be sanitize or reject.");
   }
   if (process.platform !== "win32") process.umask(0o077);
-  const gateway = await startGateway({ token, host: values.host, port, home: values.home, timezone: values.tz,
+  const names = (value?: string) => value?.split(",").map(s => s.trim()).filter(Boolean);
+  const targets = names(process.env.VAG_CLIENT_CODEX_API_URLS);
+  const workspaces = names(process.env.VAG_CLIENT_WORKSPACES);
+  const binary = process.env.VAG_CLIENT_CODEX_BIN;
+  let apiHost;
+  if (binary || targets?.length) {
+    try {
+      if (!binary || !targets?.length || !workspaces?.length) throw new Error();
+      apiHost = await isolatedCodexHost(binary, targets);
+    } catch {
+      process.stderr.write("Paired API roles disabled. Check the Codex binary, isolation and allowed resources.\n");
+    }
+  }
+  const gateway = await startGateway({
+    apiHost,
+    pairing: process.platform === "linux" && process.env.VAG_CLIENT_PAIRING !== "off",
+    visibleProfiles: names(process.env.VAG_CLIENT_PROFILES),
+    visibleWorkspaces: workspaces,
+    token, host: values.host, port, home: values.home, timezone: values.tz,
     guard: {
       pathPolicy,
       maxConcurrentRuns: readGuardNumber("VAG_MAX_CONCURRENT_RUNS", DEFAULT_GUARD.maxConcurrentRuns),

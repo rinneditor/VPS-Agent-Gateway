@@ -47,10 +47,10 @@ export class AuthGuard {
     this.#digest = createHash("sha256").update(token).digest();
   }
 
-  check(header: string | undefined, address: string): void {
+  check<T = never>(header: string | undefined, address: string, lookup?: (digest: Buffer) => T | undefined): T | undefined {
     const now = this.now();
     const candidate = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/i.exec(header ?? "")?.[1] ?? "";
-    const valid = timingSafeEqual(this.#digest, createHash("sha256").update(candidate).digest());
+    const digest = createHash("sha256").update(candidate).digest();
     let record = this.#failures.get(address);
     if (record && record.until <= now) {
       this.#failures.delete(address);
@@ -59,9 +59,11 @@ export class AuthGuard {
     if (record && record.count >= this.limit) {
       this.#rateLimited(record.until - now);
     }
-    if (valid) {
+    const valid = timingSafeEqual(this.#digest, digest);
+    const grant = valid || !candidate ? undefined : lookup?.(digest);
+    if (valid || grant !== undefined) {
       this.#failures.delete(address);
-      return;
+      return grant;
     }
 
     if (!record) {

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, readdir, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { GatewayError } from "./guard.js";
-import { CLI_IDS } from "../sdk/protocol.js";
+import { CLI_IDS, pairId, type ApiSlot } from "../sdk/protocol.js";
 import { parseApi } from "./codex-api.js";
 import type { CliId, CodexApi, ProfileRecord } from "../sdk/protocol.js";
 
@@ -109,7 +109,7 @@ export class ProfileStore {
     return new ProfileStore(home, profiles, workspaces);
   }
 
-  async create(id: string, cli: CliId, api?: CodexApi): Promise<ProfileRecord> {
+  async create(id: string, cli: CliId, api?: CodexApi, ownerGrant?: string): Promise<ProfileRecord> {
     const root = join(this.profilesRoot, validateProfileId(id));
     await checkedPath(this.home, this.profilesRoot, "dir");
     try {
@@ -134,7 +134,8 @@ export class ProfileStore {
       for (const dir of homeDirs) await privateDirectory(paths.home, join(paths.home, dir));
       if (api) {
         if (cli !== "codex") throw new GatewayError(400, "API_CONFIG", "Expected Codex.");
-        await writeFile(join(paths.home, apiFile), JSON.stringify(parseApi(api)), { mode: 0o600, flag: "wx" });
+        await writeFile(join(paths.home, apiFile), JSON.stringify({ ...parseApi(api), revision: randomUUID(), ownerGrant }),
+          { mode: 0o600, flag: "wx" });
       }
       const record = { id, cli, createdAt: Date.now(), instanceId: randomUUID() };
       await writeFile(join(root, "meta.json"), JSON.stringify(record) + "\n", { mode: 0o600, flag: "wx" });
@@ -215,14 +216,17 @@ export class ProfileStore {
     return (await this.#records()).map(profile => profile.id);
   }
 
-  async listWithBrowserCache(): Promise<(ProfileRecord & { hasBrowserCache: boolean; apiModel?: string })[]> {
+  async listWithBrowserCache(): Promise<(ProfileRecord & {
+    hasBrowserCache: boolean; apiModel?: string; api?: ApiSlot; ownerGrant?: string;
+  })[]> {
     const records = await this.#records();
     return Promise.all(records.map(async record => {
       const { root, chrome } = profilePaths(join(this.profilesRoot, record.id));
       try {
         const path = await checkedPath(root, chrome, "dir");
         const api = record.cli === "codex" ? await readCodexApi({ home: join(root, "home") }) : undefined;
-        return { ...record, ...(api ? { apiModel: api.model } : {}), hasBrowserCache: (await readdir(path)).length > 0 };
+        return { ...record, ...(api ? { apiModel: api.model, api: apiSummary(record, api), ownerGrant: api.ownerGrant } : {}),
+          hasBrowserCache: (await readdir(path)).length > 0 };
       } catch (error) {
         if (!missingOrUnsafe(error)) throw error;
         return { ...record, hasBrowserCache: false };
@@ -318,10 +322,34 @@ export class ProfileStore {
   }
 }
 
-export async function readCodexApi(profile: Pick<Profile, "home">): Promise<CodexApi | undefined> {
+export interface StoredApi extends CodexApi { revision: string; ownerGrant?: string }
+
+export function apiSummary(record: ProfileRecord, api: StoredApi): ApiSlot {
+  return { profile: record.id, instanceId: record.instanceId!, revision: api.revision, baseUrl: api.baseUrl, model: api.model };
+}
+
+export async function replaceCodexApi(profile: Profile, previous: StoredApi, value: CodexApi, signal: AbortSignal) {
+  const path = await checkedPath(profile.home, join(profile.home, apiFile), "file");
+  const temp = path + "." + randomUUID();
+  const next = { ...parseApi(value), revision: randomUUID(), ownerGrant: previous.ownerGrant };
+  try {
+    await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: "wx", flush: true });
+    signal.throwIfAborted();
+    await rename(temp, path);
+    return apiSummary(profile, next);
+  } finally {
+    await unlink(temp).catch((error: unknown) => { if (!isMissing(error)) throw error; });
+  }
+}
+
+export async function readCodexApi(profile: Pick<Profile, "home">): Promise<StoredApi | undefined> {
   try {
     const path = await checkedPath(profile.home, join(profile.home, apiFile), "file");
-    return parseApi(JSON.parse(await readFile(path, "utf8")));
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    const api = parseApi(raw);
+    if ((raw.ownerGrant !== undefined && !pairId(raw.ownerGrant)) ||
+        (raw.revision !== undefined && !pairId(raw.revision))) throw new Error();
+    return { ...api, revision: raw.revision ?? "legacy-api-config", ownerGrant: raw.ownerGrant };
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw new GatewayError(409, "API_CONFIG", "Invalid API profile.");

@@ -1442,3 +1442,11 @@ dialog.appUpdate:not([open]) { display: none; }
 .apiModel small { line-height: 1.45; }
 .modal:has(.apiModel) { gap: 12px; }
 .modal:has(.apiModel) .two { margin: 0; }
+
+.agentTabs button { flex: 1; }
+.connectionPanel { width: min(540px, 94vw); }
+.connectionRows { padding: 8px 22px; }
+.connectionRows > div { display: flex; align-items: center; gap: 8px; min-height: 46px; border-bottom: 1px solid #8795a31f; }
+.connectionRows span { flex: 0 0 86px; font-size: 13px; }
+.connectionRows code { min-width: 0; flex: 1; overflow-wrap: anywhere; font-size: 12px; user-select: text; }
+.connectionRows p { font-size: 12px; line-height: 1.6; min-height: 38px; opacity: .8; }

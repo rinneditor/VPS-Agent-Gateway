@@ -318,9 +318,13 @@ def desktop_update(expected=None):
 
 
 
+# AGENT_CLI_SOURCE
+
 def main(step):
     os.umask(0o077)
     os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", DEBIAN_FRONTEND="noninteractive")
+    if step == "cliStatus":
+        return cli_main(step, "", "", "")
     if step == "inspect":
         return json.dumps(inspect())
     if step == "desktopVersions":
@@ -329,11 +333,13 @@ def main(step):
         if gateway_state() != "ready":
             return "GATEWAY_MISSING"
         return gateway_version()
-    if step not in ("gateway", "desktop", "account", "upgrade", "desktopUpgrade"):
+    if step not in ("gateway", "desktop", "account", "upgrade", "desktopUpgrade", "cliInstall"):
         return "DEPLOY_CONFLICT"
     fd = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if step == "cliInstall":
+            return cli_main(step, "CLI_NAME", "CLI_BEFORE", "CLI_TARGET")
         if step == "desktopUpgrade":
             return desktop_update("DESKTOP_DIGEST")
         if step == "upgrade":

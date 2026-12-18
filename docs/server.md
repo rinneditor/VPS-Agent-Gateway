@@ -103,6 +103,7 @@ ssh -N -o ExitOnForwardFailure=yes -o Compression=no -o ControlPath=none \
 | --- | --- |
 | 查看节点、CLI、浏览器和原生桌面状态 | `GET /v1/info` |
 | 列出槽位与缓存、查询登录态 | `GET /v1/profiles`、`GET /v1/profiles/{id}/auth` |
+| 管理 Codex 自定义接口槽位 | `POST /v1/codex-api/{models,test,create,update}` |
 | 创建槽位、登录、登出、删除 | `POST /v1/profiles/{id}`、`POST /v1/profiles/{id}/login`、`POST /v1/profiles/{id}/logout`、`DELETE /v1/profiles/{id}` |
 | 运行、查询和中止 | `POST /v1/runs`、`GET /v1/runs`、`POST /v1/runs/{runId}/cancel` |
 
@@ -111,3 +112,49 @@ ssh -N -o ExitOnForwardFailure=yes -o Compression=no -o ControlPath=none \
 AGY 的两种登录模式都启动 `agy acp --login`。远端模式优先自动中继匹配本轮标签与 OAuth state 的回调。托管页清除地址参数后，VAG 可从本轮活跃的 AGY 最终回调页读取可见授权码，并交给同一登录 PTY。运行使用 `--conversation` 和 NDJSON stdin。`local-bridge` 在槽位的临时 HOME 中读取 `.gemini/config/mcp_config.json`，用 `--settings` 应用本轮权限。登录状态用 `agy usage --json`。 [AGY 无头模式](https://antigravity.google/docs/cli/headless/) · [MCP 配置](https://antigravity.google/docs/mcp) · [AGY 登录](https://antigravity.google/docs/cli/install/)
 
 完整路由、错误和 TypeScript 用法见 [VAG v1 协议](PROTOCOL-v1.md) · [VAG 架构设计](VPS-Agent-Gateway-Architecture.md)。
+
+## SSH 客户端配对
+
+Linux 用户级服务默认提供配对。升级时保留原来的数据目录、env 和槽位，重启用户服务即可。旧客户端仍可使用服务令牌。首次配对需要用户核对 SSH 主机指纹、登录账号和申请范围。可配对的 SSH 账号本身拥有服务所有者权限，请只向可信设备开放该账号。仅转发 HTTP 端口不能签发凭据。
+
+客户端应按 [配对协议](PROTOCOL-v1.md#ssh-客户端配对) 调用 SDK。配对命令只供程序使用，直接在终端运行会把一次性响应写到终端。不要把响应重定向到日志、聊天或普通配置文件。标准安装只签发 `node:read`，不允许启动与服务同 UID 的工程进程。需要可见的摘要时，在 `~/.vag/env` 配置以下变量并重启服务。示例名称请替换为实际名称。
+
+```ini
+VAG_CLIENT_PROFILES=work,personal
+VAG_CLIENT_WORKSPACES=demo
+VAG_CLIENT_CODEX_BIN=/home/agent/.local/bin/codex-real
+VAG_CLIENT_CODEX_API_URLS=http://127.0.0.1:57978/v1
+```
+
+默认两份名单均为空。名单按名称精确匹配，对该实例的所有只读客户端生效。设置 `VAG_CLIENT_PAIRING=off` 并重启会暂停新配对和已有客户端鉴权，保留所有者的本机管理命令。重新打开前如需永久失效，请先撤销。操作不登出模型账号，也不轮换服务令牌。
+
+`VAG_CLIENT_CODEX_BIN`、`VAG_CLIENT_CODEX_API_URLS` 与 `VAG_CLIENT_WORKSPACES` 必须同时配置，且只在 Linux 上启用配对客户端的 Codex 自定义接口角色。服务启动时会验证原生 Codex 可执行文件、隔离环境、允许的接口根地址和工程名单，任一项失败就不声明 `codex-api-roles-v1`。地址按逗号分隔，只接受 HTTPS 或明确的本机 HTTP 回环地址。密钥由客户端临时提交给对应槽位，VAG 只在主机内保存，接口摘要和错误不返回密钥。配对客户端须同时持有 `node:read`、`runs:use`、`profiles:api`，角色运行使用 `vps-workspace`，权限仅允许 `plan` 或 `auto`。
+
+```sh
+node ~/.vag/bin/vag.mjs client list
+node ~/.vag/bin/vag.mjs client revoke GRANT_ID
+node ~/.vag/bin/vag.mjs client revoke-all
+```
+
+单项撤销命令中的占位符应替换为列表返回的授权 ID。换设备时先验证新授权并加密保存，再撤销旧授权。轮换服务令牌只影响使用服务令牌的客户端。回滚软件前停止新配对，撤销在途授权、等待运行清理并归档授权记录。旧软件不会处理客户端凭据。
+
+### 存储和恢复
+
+服务数据目录及其 `clients/` 子目录必须属于服务用户，权限为 0700。管理套接字 `clients/control.sock` 和 `clients/grants.json` 权限为 0600。授权库仅保存密钥摘要和元数据。发现链接、已有套接字或权限异常时停止开放配对，原服务令牌路径继续工作。异常退出留下套接字时，先停服务并确认没有其他实例使用该路径，再由所有者处理遗留套接字。
+
+`~/.vag-client-state/` 按数据目录路径保存独立校验记录，必须与数据备份分开管理。只还原旧授权库会导致校验失败。校验失败、迁移到新主机或无法确认恢复代次时，先关闭服务，分别归档原 `clients/` 和对应校验记录，再以空库启动，重新核对节点并配对。若整机快照同时回滚两份文件，离线校验无法识别同代旧快照，必须在恢复网络访问前执行上述失效流程。
+
+## 原生 CLI 通道的启用条件
+
+标准用户服务没有独立工程沙箱，默认不签发 native:use。不要通过放宽目录权限、共用服务账号或手动修改授权库来打开通道。原有 local-bridge、vps-workspace 和管理令牌继续可用。
+
+嵌入宿主可通过 startGateway 注入独立的 NativeHost、客户端授权库和资源名单。宿主负责校验已安装版本、官方协议握手、只允许本轮管道或私有回环端点、无账号工程身份、路径及网络边界、权限档和进程组回收。Claude 角色还需只注册本轮受控的 MCP 来源，禁用其他工具来源。只有全部条件得到验证后才能声明对应的能力。当前仓库提供协议、生命周期和适配层，以及测试宿主，不提供生产沙箱实现。
+
+根包构建后可在安装相应 CLI 的开发机上单独运行 node tests/native-codex-smoke.mjs 和 node tests/native-claude-smoke.mjs。它们使用临时 HOME，验证官方握手，不发送模型请求。操作顺序见 [原生通道协议](PROTOCOL-v1.md#原生-cli-分离通道)。
+
+## 审查修复计划
+
+以下两篇均待实施，按顺序完成。已开放的能力仍以 [v1 协议](PROTOCOL-v1.md) 和实际节点返回为准。
+
+1. [VAG 18 审查修复 · 配对提交失败与授权回收](reviews/18_SSH_CLIENT_PAIRING_FIXES.md)覆盖本地提交回滚、结果不明和撤销回执丢失。
+2. [VAG 19 审查修复 · 执行前核验、工具权限与租约回收](reviews/19_NATIVE_CLI_CHANNEL_FIXES.md)覆盖通道放行顺序、Claude 工具范围、清理迟到、工程互斥与 Codex 权限验证。

@@ -27,10 +27,11 @@ import { validate } from "./ipc";
 import { bindVpb, importVpb } from "./vpb";
 import { setupOptions, manageVpb } from "./vpb-bootstrap";
 import { probeRoute } from "./route";
-import { inspectNode, deployNode, manageGateway, manageRemoteDesktop } from "./initialize";
+import { inspectNode, deployNode, manageAgents, manageGateway, manageRemoteDesktop } from "./initialize";
 import { generateKey } from "./keypair";
 import { verifyHost } from "./host-trust";
-import { setTrustRoot } from "./tunnel";
+import { resolveConnection, sendToCoWork, timedCopy } from "./connection";
+import { remote, setTrustRoot } from "./tunnel";
 import { sshBinding, isVpb, viaProxy, type VpbPhase, type Notice, type DesktopUpdate, type NodeConfig } from "../shared";
 
 // Keep Chromium compositing below the native RDP child HWND on Windows.
@@ -45,6 +46,7 @@ const initializing = new Set<string>();
 const imports = new Set<AbortController>();
 const cleanup = new Set<Promise<void>>();
 let store: Store, main: BrowserWindow, tray: Tray;
+const tokenClipboard = timedCopy(clipboard);
 let exiting = false,
   done = false;
 const ui = join(__dirname, "ui/index.html");
@@ -189,6 +191,7 @@ async function stop(n: NodeEntry) {
 async function quit() {
   if (exiting) return;
   exiting = true;
+  await tokenClipboard.clear();
   updateJob?.abort();
   for (const request of imports) request.abort();
   await Promise.allSettled([...nodes.values()].map(stop));
@@ -545,6 +548,32 @@ async function boot() {
         else await login.act(op, a, (t) => clipboard.writeText(t));
         return { ok: true };
       }
+      if (["connectionInfo", "copyConnection", "copyToken", "revealToken", "importCoWork"].includes(op)) {
+        const id = String(a.id);
+        const node = nodes.get(id)?.monitor.view.config;
+        check(node && !initializing.has(id), "NODE_CHANGED");
+        const current = () => check(!exiting && nodes.get(id)?.monitor.view.config === node, "NODE_CHANGED");
+        if (op === "connectionInfo" || op === "copyConnection") {
+          const connection = await resolveConnection(node);
+          current();
+          if (op === "connectionInfo") return { ok: true, connection };
+          const value = connection[a.field as "host" | "port" | "username" | "identityFile"];
+          check(value, "SSH_IDENTITY");
+          await clipboard.writeText(String(value));
+          return { ok: true };
+        }
+        const job = new AbortController();
+        imports.add(job);
+        try {
+          const connection = op === "importCoWork" ? await resolveConnection(node) : undefined;
+          const token = await remote(node, "token", job.signal);
+          current();
+          if (connection) await sendToCoWork(node, connection, token);
+          else if (op === "copyToken") await tokenClipboard.copy(token);
+          else return { ok: true, token };
+          return { ok: true };
+        } finally { imports.delete(job); }
+      }
       if (op === "apiModels" || op === "apiTest" || op === "apiCreate") {
         const monitor = nodes.get(String(a.id))?.monitor;
         check(monitor && !initializing.has(String(a.id)), "DISCONNECTED");
@@ -581,7 +610,7 @@ async function boot() {
         else shell.showItemInFolder(key.path + ".pub");
         return { ok: true };
       }
-      if (op === "checkRemoteDesktop" || op === "upgradeRemoteDesktop" || op === "inspectNode" || op === "deployNode" || op === "checkGateway" || op === "upgradeGateway" || op === "checkVpb" || op === "upgradeVpb") {
+      if (op === "checkAgents" || op === "installAgent" || op === "checkRemoteDesktop" || op === "upgradeRemoteDesktop" || op === "inspectNode" || op === "deployNode" || op === "checkGateway" || op === "upgradeGateway" || op === "checkVpb" || op === "upgradeVpb") {
         const id = String(a.id);
         const entry = nodes.get(id);
         check(entry, "NODE_CHANGED");
@@ -593,6 +622,22 @@ async function boot() {
         initializing.add(id);
         try {
           entry.monitor.cancelDiscovery();
+          if (op === "checkAgents" || op === "installAgent") {
+            check(op === "checkAgents" || state === "offline", "DISCONNECT_FIRST");
+            const agents = await manageAgents(node, job.signal, op === "installAgent" ? a.cli as CliId : undefined,
+              async row => {
+                const action = row.current ? "更新" : "安装";
+                const name = { codex: "Codex CLI", "claude-code": "Claude Code", antigravity: "Antigravity CLI" }[row.cli];
+                const choice = await dialog.showMessageBox(main, {
+                  type: "question", title: action + name, message: node.name + " · " + name,
+                  detail: (row.current ? row.current + " → " : "") + row.latest +
+                    "\n将由该节点的 SSH 用户从官方来源下载并" + action + "，不使用 sudo。不会自动登录账号。",
+                  buttons: ["取消", "确认" + action], cancelId: 0, defaultId: 0,
+                });
+                return choice.response === 1;
+              });
+            return { ok: true, agents };
+          }
           if (op === "checkRemoteDesktop" || op === "upgradeRemoteDesktop") {
             check(op === "checkRemoteDesktop" || state === "offline", "DISCONNECT_FIRST");
             try {

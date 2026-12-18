@@ -1413,3 +1413,65 @@ test("Codex API IPC is restricted to main window, selected node and validated fi
     assert.throws(() => validate(false, op, { ...input, extra: true }));
   }
 });
+
+import { manageAgents, parseAgents, setupScript as agentSetup } from "../electron/initialize";
+test("agent CLI installs bind the selected CLI and version to a confirmed plan", async () => {
+  const signal = new AbortController().signal;
+  const rows = [
+    { cli: "codex", current: "0.9.0", latest: "0.10.0", managed: true, wrapped: true },
+    { cli: "claude-code", current: "", latest: "2.0.1", managed: true },
+    { cli: "antigravity", current: "1.2.3", latest: "1.2.4", managed: false },
+  ];
+  let writes = 0;
+  const execute = async (_n: unknown, _s: unknown, step: string, plan = "") => {
+    if (step === "cliStatus") return JSON.stringify(rows);
+    assert.equal(step, "cliInstall");
+    const item = parseAgents(plan)[0]!;
+    assert.ok(agentSetup("cliInstall", plan).includes('cli_main(step, "' + item.cli + '", "' + item.current + '", "' + item.latest + '")'));
+    rows.find(row => row.cli === item.cli)!.current = item.latest;
+    writes++;
+    return "OK";
+  };
+  await assert.rejects(manageAgents(node, signal, "codex", async () => false, execute), /DECLINED/);
+  await assert.rejects(manageAgents(node, signal, "antigravity", async () => true, execute), /CLI_CHANGED/);
+  assert.equal(writes, 0);
+  await manageAgents(node, signal, "codex", async () => true, execute);
+  await manageAgents(node, signal, "claude-code", async () => true, execute);
+  assert.equal(writes, 2);
+  await assert.rejects(manageAgents(node, signal, "codex", async () => true, execute), /CLI_CHANGED/);
+  assert.throws(() => validate(true, "installAgent", { id: node.id, cli: "codex" }));
+  assert.throws(() => validate(false, "installAgent", { id: node.id, cli: "other" }));
+  assert.throws(() => validate(false, "installAgent", { id: node.id, cli: "codex", command: "other" }));
+  assert.throws(() => parseAgents(JSON.stringify([{ ...rows[0], latest: "2.0.0;bad" }])));
+});
+
+import { parseConnection, timedCopy } from "../electron/connection";
+test("connection info resolves SSH fields and detects jump hosts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vag-key-"));
+  try {
+    const key = join(dir, "test key");
+    writeFileSync(key, "fixture");
+    const info = await parseConnection("hostname host.test\r\nuser guest\r\nport 2222\r\nidentityfile " + key + "\r\nproxyjump relay");
+    assert.equal(info.identityFile, key);
+    assert.equal(info.port, 2222);
+    assert.equal(info.username, "guest");
+    assert.equal(info.customRoute, true);
+  } finally { rmSync(dir, { recursive: true }); }
+});
+test("clipboard expiry preserves later content and limits token IPC", async () => {
+  let value = "";
+  const copy = timedCopy({ async writeText(text) { value = text; }, readText: async () => value, clear() { value = ""; } });
+  await copy.copy("fixture");
+  value = "new text";
+  await copy.clear();
+  assert.equal(value, "new text");
+  await copy.copy("fixture");
+  await copy.clear();
+  assert.equal(value, "");
+  for (const op of ["copyToken", "revealToken", "importCoWork", "connectionInfo"]) {
+    validate(false, op, { id: "one" });
+    assert.throws(() => validate(true, op, { id: "one" }));
+    assert.throws(() => validate(false, op, { id: "one", token: "fixture" }));
+  }
+  assert.throws(() => validate(false, "copyConnection", { id: "one", field: "token" }));
+});

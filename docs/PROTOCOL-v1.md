@@ -1,6 +1,6 @@
 # VAG v1 协议
 
-协议版本为 `1.0`。默认 API 地址为 `http://127.0.0.1:8000`，桌面端通过 SSH 正向转发访问。所有端点要求 `Authorization: Bearer <VAG_TOKEN>`。JSON 请求使用 `Content-Type: application/json`。字段名采用 camelCase，时间戳为 Unix 毫秒。
+协议版本为 `1.0`。默认 API 地址为 `http://127.0.0.1:8000`，桌面端通过 SSH 正向转发访问。所有端点要求 `Authorization: Bearer <token>`，可使用服务令牌或满足对应范围的客户端令牌。JSON 请求使用 `Content-Type: application/json`。字段名采用 camelCase，时间戳为 Unix 毫秒。
 
 ## 端点
 
@@ -10,6 +10,10 @@
 | `GET /v1/profiles` | 空 | `{ profiles: ProfileSummary[] }`，含槽位元数据、占用状态、活跃运行 ID 和缓存状态 |
 | `POST /v1/profiles/{id}` | `{ cli }`，CLI 为 `claude-code`、`codex` 或 `antigravity` | `201`，`ProfileRecord` 含 `id`、`cli`、`createdAt`。同 ID 和 CLI 重试会返回原记录 |
 | `GET /v1/profiles/{id}/auth` | 空 | `ProfileAuthStatus`，状态为 `authenticated`、`unauthenticated`、`expired` 或 `unknown`，可含脱敏 `accountHint`、`updatedAt`、`detail` |
+| `POST /v1/codex-api/models` | `{ baseUrl, apiKey }`，或带已保存槽位的 `profile, instanceId, revision` | `{ models: string[] }`。只访问节点配置的接口根地址，拒绝重定向和 URL 内凭据 |
+| `POST /v1/codex-api/test` | `{ baseUrl, apiKey, model }`，或带槽位绑定 | `{ models: [] }`。只在用户明确点击时发送一条短 Responses 请求 |
+| `POST /v1/codex-api/create` | `{ profile, baseUrl, apiKey, model }` | `201`，返回无密钥的 `ApiSlot` 摘要。重名和不受允许的地址拒绝 |
+| `POST /v1/codex-api/update` | `{ profile, instanceId, revision, baseUrl, model, apiKey? }` | `ApiSlot` 摘要。地址变化必须提供新 Key，成功后生成新 revision |
 | `POST /v1/profiles/{id}/logout` | 空或 `{ clearBrowserCache? }` | `{ status: "logged_out", profileId, clearedBrowserCache }`。清除该槽位的 CLI 凭据 |
 | `DELETE /v1/profiles/{id}` | 空 | `{ status: "deleted", profileId }`。等待该槽位的活跃进程和授权盒退出后清理目录 |
 | `POST /v1/browser/start` | `{ profileId, idleTimeoutSec? }` | `{ status: "running", profileId, width, height, expiresAt }` |
@@ -236,3 +240,65 @@ for await (const event of client.run(request, abort.signal)) {
 SDK 调用 `client.deleteIdleProfile(id, instanceId, signal)`，条件失败时不得自动降级到原有强制删除。调用 `client.withBrowserSession(randomUUID())` 获得本轮专用客户端，用它执行所有相关调用。浏览器会话标识防止控制请求串到另一轮，不能代替网关 Bearer 鉴权或隔离持有同一令牌的管理员。原有 DELETE 仍能强制结束任务和删除槽位。
 
 从 `vps-agent-gateway/rdp` 导入 `probeRdpTlsFingerprint({ port, timeoutMs, signal })`，仅在 Node 主进程运行。函数在本机回环转发端口完成 X.224 与 TLS，返回证书 DER 的 SHA-256 小写十六进制。应用须另行核对 API 和已确认的信任记录。
+
+## SSH 客户端配对
+
+本扩展保持协议版本 `1.0`。首次探测使用已核验 SSH 用户和主机密钥的连接，固定执行 `node ~/.vag/bin/vag.mjs client pair --stdio`，禁用 PTY 和 agent 转发。用户输入只经 stdin 发送。每次写入单个 UTF-8 JSON 对象后关闭 stdin，消息上限 8192 字节。stdout 只允许一条 JSON 响应。不要在 SSH 异常、调试日志或界面中回显原始输出。
+
+1. 发送 `{version:1,requestId,clientId,label,scopes,expectedNodeId?}`。每次申请和每个安装分别用安全随机 UUID 标识请求和客户端，重配携带原节点 ID。标签 1–80 个字符。响应包含 `{version:1,requestId,clientId,nodeId,grantId,token,scopes,activateBy,expiresAt}`。密钥为 32 个随机字节的 base64url 表示，仅签发时返回一次。期限为待激活 120 秒、签发起 90 天。每分钟至多签发 10 次。
+2. 先加密暂存，再经同一 SSH 连接的回环正向转发使用新凭据。`POST /v1/clients/self/activate` 只接受 `{requestId,nodeId,grantId}`。成功返回 `{nodeId,grantId,scopes,expiresAt,state:"active"}`。相同绑定可幂等重试。待激活状态只能激活或自助撤销。
+3. `GET /v1/info` 必须匹配节点 ID、能力 `client-pairing-v1` 及 `clientGrant: {grantId,scopes,expiresAt}` 后再提交。SDK 的 `pairClient` 由宿主提供 SSH 传输、加密暂存和提交回调。断线时用 `resumePairing` 和同一暂存记录恢复。取消可传入 AbortSignal。如果撤销未获成功响应，保留记录待管理员核对。
+4. `DELETE /v1/clients/self` 无请求体，成功返回 `{grantId,state:"revoked"}`。撤销后认证返回 401。普通 401 不能证明已撤销。服务令牌不调用这两个自助接口。
+
+标准用户级安装仅签发 `node:read`，允许读取 info、profiles 和 workspaces 中的授权摘要。未列入名单的资源不可见。嵌入式宿主提供独立隔离的运行器及资源名单后，`runs:use` 可在已有槽位发起新任务，仅能列出和取消自身任务，不接受外部会话 ID。明确配置了受隔离的 Codex、允许的接口根地址和工程名单，并申请 `profiles:api` 后，配对客户端才能管理自己的 Codex API 槽位和发起 `vps-workspace` 运行。此路径只接受 `plan` 或 `auto`，不开放浏览器、OAuth、原生通道或本机工具桥。提供隔离浏览器并显式授权 `profiles:manage` 后才能操作允许的槽位登录、状态、登出、按实例空闲删除和本人浏览器。其他路由默认拒绝。标准 Linux 用户服务不签发 `native:use`。
+
+SSH 失败非零退出，返回 `{version:1,requestId,error:{code,retryAfterSec?}}`。无法解析请求标识时为空字符串。重复待激活请求返回 PAIR_PENDING，等待过期或由管理员撤销后使用新请求。PAIR_RATE_LIMIT 按提示等待。PAIR_UNSUPPORTED 可由用户选择手动方式。PAIR_DISABLED、PAIR_FORBIDDEN 不自动重试或提权。PAIR_EXPIRED、PAIR_NODE_CHANGED 需重新核验。PAIR_INVALID 和 PAIR_STORAGE 分别表示消息或存储异常。HTTP 401、403、429 分别表示无效凭据、权限不足、限流，429 遵循 Retry-After。网关错误不改变角色登录态。
+
+### 配对提交与恢复
+
+宿主在 stageEncrypted 中保存绑定、连接修订号和 staged 阶段。markRecovery(binding, state)、readRecovery(binding) 和 clearRecovery(binding) 按 nodeId、clientId、requestId、grantId 操作同一条加密记录。宿主须在 commit(info) 事务中检查连接修订号，旧尝试不可覆盖新绑定。SDK 合并同绑定的并发恢复。重启后由宿主读取原凭据并调用 resumePairing，不能重新签发。未提供持久化阶段回调的旧宿主只支持进程内恢复，结果不明须人工核对。
+
+明确收到其他节点 ID 后立即停止，不向该目标补发撤销请求，应先核对 SSH 身份。提交前记录 committing。commit 正常返回即成功。抛错时 inspectCommit(binding) 返回 committed、rolled-back 或 unknown。已提交只核验 info，不重提或撤销。确定回滚只撤销新授权。缺少证据时报告 PAIR_COMMIT_UNKNOWN，保留恢复记录。进入提交后取消也按事务结果处理。重配成功后由宿主独立撤销旧客户端授权。
+
+暂存失败、权限不足、取消及明确回滚使用独立 5 秒撤销期限。记录 revoking 后只可继续补偿。仅匹配 grantId 和 revoked 状态的回执可确认撤销。断线、超时、401 或错误回执均返回 PAIR_REVOKE_UNCONFIRMED。PairRecoveryError 只提供脱敏绑定、expiresAt 和 originalCode。暂存未成功时按 activateBy 核对未激活授权。恢复记录仅在已提交或确认撤销后清理。不要用服务令牌进行自助撤销。
+
+## 原生 CLI 分离通道
+
+此扩展用于受信任的嵌入式宿主，协议仍为 1.0。标准安装未配置进程沙箱和隔离宿主，不会声明此能力。只安装 CLI 或升级 SDK 不会启用执行权限。服务令牌沿用原有接口。客户端必须持有 node:read、native:use，远端角色另需 runs:use。节点和资源名单均由服务端核对。现有 runs 不自动切换到新通道。
+
+### 协商与控制
+
+先检查 GET /v1/info 的 capabilities 是否包含 native-channels-v1。SDK 的 nativeCapabilities() 会执行此检查。GET /v1/native/capabilities 返回 version、nodeId、每次启动重新生成的 bootId 和 adapters。适配器按 cli、remotePart、transport、cliVersion、permissions、features 分开报告 available 和不可用原因。negotiateNative() 只匹配一端 role、一端 executor、相同版本和传输、共同权限、workspace-bound 和 cancel。当前验证版本为 Codex 0.178.0 和 Claude Code 2.1.351。版本、隔离或握手不匹配时停止。
+
+| SDK 方法 | HTTP | 约束 |
+| --- | --- | --- |
+| prepareNative | POST /v1/native/leases | 按授权和 runId 去重。重复请求返回当前状态，内容冲突为 RUN_ID_CONFLICT |
+| nativeStatus | GET /v1/native/leases/{runId} | 只显示本授权的状态与序号，不重播数据 |
+| openNativeChannel | GET /v1/native/leases/{runId}/channel | Node 主进程通过 SSH 回环地址发起一次 HTTP Upgrade，协议 vag-native-v1。拒绝浏览器来源 |
+| startNative | POST /v1/native/leases/{runId}/start | 只可消费一次，响应为 SSE |
+| replyNative | POST /v1/native/leases/{runId}/reply | 仅接受本轮 requestId 和 decision 或 answers。过期、重复或错轮返回 409 INTERACTION_STALE |
+| nativeControl | POST /v1/native/leases/{runId}/renew、cancel 或 release | 续期、取消或正常释放执行器，空对象请求体 |
+
+除创建和状态查询外，租约请求同时提交 Bearer 和 X-VAG-Lease-Id。每次 Upgrade 独立鉴权并共享原有失败限流。控制、数据和事件使用同一 SSH 正向隧道的独立连接。不要在浏览器渲染进程中传递授权。服务端不接受自选地址、环境变量、启动命令或 mcpBridge。
+
+创建请求为 NativeCreate，公共字段包括 version 为 1、nodeId、bootId、runId、bindingId、cli、remotePart、transport、permissionMode 和 timeoutSec（1–3600）。仅支持协商通过的 plan、default、auto。runId 使用随机 UUID，bindingId 为不含路径或账号的绑定标识。
+
+- role 追加 profileId、profileInstanceId 和本机工程的 workspaceKey。启动提交 message、可选 model、effort、systemPrompt。Codex 另需独立的 execAuth，使用 32 随机字节的 base64url 表示。无可信历史映射时不接收 sessionId；当前不声明图片能力。
+- executor 追加 vpsWorkspace，首次返回 workspaceKey，后续由客户端保存并以 expectedWorkspaceKey 回传。Codex 创建时仅提交 execAuthDigest，取上述令牌字符串的 SHA-256 小写十六进制。启动仅接受空对象。收到 ready 并核对工程环境后才可启动本机角色。
+- Codex 使用 codex-exec-ws。角色通过 environment/add、environment/info 和独立的工作根校验绑定本轮环境。Claude Code 使用 claude-mcp-stdio，仅开放协商范围内的 MCP 工具。工程端不传入槽位 HOME。没有经核验的隔离启动器时不启动官方进程。
+
+### 状态和失败处理
+
+NativeLease 含 nodeId、bootId、runId、bindingId、workspaceKey、leaseId、expiresAt、state、lastSeq 和可选 reason。SSE 带 runId、leaseId 及从 1 递增的 seq。ready 事件回传绑定、工作根标识、方向、CLI、传输、权限和特性。角色可报告文本、思考、工具、用量、会话标识、approval 和 question。审批 decision 为 approve 或 deny。问题 answers 是字符串数组。
+
+租约 30 秒失联回收，建议每 10 秒续期。启动限时 15 秒，续期不突破整轮上限。正常释放由宿主确认排空及进程退出。取消先返回 cancelling。断线、撤销、过期和关闭服务均触发回收。终态 completed、released、aborted、failed 保留 10 分钟，内存最多 1024 份。清理未确认时标记 unknown 和 CLEANUP_UNCONFIRMED，保留资源锁。released 只说明执行器已释放。查无记录和服务重启均不意味着工程未改动。
+
+### 执行前核验与回收
+
+attached 只表示已认证并锁定连接。ready 之前的普通字节直接终止通道，不缓存重发。受控角色宿主必须显式提供 controlledHandshake 与绑定本轮 leaseId 的 handshakeOnly，独立完成控制握手。进程归属、隔离、账号、读写根、授权、有效期和资源身份全部复核后才开放转发。Codex 的 permissions 只公布与宿主逐档实测 verifiedPermissions 的交集。工作根变化返回 BINDING_CHANGED，沙箱或审批策略不匹配返回 CAPABILITY_UNAVAILABLE。
+
+Claude 的工具范围取权限档、不可变宿主证明和本轮 MCP 发现结果的交集。分页完成前暂停调用，重新发现只能缩小权限，来源重启须重新建立租约。普通 v1 工作区运行与原生工程租约通过规范路径段及目录身份共同排斥父子目录和同一目录，独立兄弟工程可以并行。
+
+NativeLease.cleanupConfirmed 是可选布尔字段。清理等待 5 秒后若仍未确认，状态为 unknown，原因是 CLEANUP_UNCONFIRMED，expiresAt 为 0 表示不能按时间解锁。只有原清理任务明确确认整组退出，且持有者、资源锁及启动代次仍匹配时才释放。可查询到 cleanupConfirmed 为 true，此时明确取消返回 aborted，工程结果不确定时仍返回 unknown / RESULT_UNCONFIRMED。SSE 不补发第二次终态。长期未确认时由管理员核对原进程组和工作树，不能据主进程退出或计时器到期强行解锁。
+
+遇到 CAPABILITY_UNAVAILABLE 或 ISOLATION_UNAVAILABLE 时不自动降级。BINDING_CHANGED 需要重新核对工程或账号。LEASE_EXPIRED、CHANNEL_LOST 后查询原状态，禁止自动重放工具请求。TOOL_FAILED 与账号登录状态相互独立。

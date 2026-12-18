@@ -203,12 +203,15 @@ export function parseRunRequest(value: unknown, policy: GuardPolicySummary): Run
     throw invalidRequest("mcpBridge is only valid in local-bridge mode.");
   }
   const permissionMode = body.permissionMode;
+  const apiBinding = body.apiBinding === undefined ? undefined : object(body.apiBinding);
   if (permissionMode !== undefined && permissionMode !== "plan" && permissionMode !== "default" && permissionMode !== "auto") {
     throw invalidRequest("Choose a valid permissionMode.");
   }
   return {
     runId: body.runId === undefined ? undefined : validateRunId(requiredText(body.runId, "runId")),
     profileId: validateProfileId(requiredText(body.profileId, "profileId")),
+    ...(apiBinding ? { apiBinding: { instanceId: requiredText(apiBinding.instanceId, "instanceId"),
+      revision: requiredText(apiBinding.revision, "revision") } } : {}),
     message: sanitizeLocalPaths(requiredText(body.message, "message"), policy.pathPolicy),
     systemPrompt: body.systemPrompt == null ? undefined
       : sanitizeLocalPaths(requiredText(body.systemPrompt, "systemPrompt"), policy.pathPolicy),

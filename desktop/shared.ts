@@ -109,7 +109,9 @@ export type Notice =
       phase: "waiting" | "ready" | "code" | "checking" | "success" | "failure";
       message: string;
     };
+export type ConnectionInfo = { host: string; port: number; username: string; identityFile?: string; ambiguous?: boolean; customRoute: boolean };
 export const mainOps = [
+  "connectionInfo", "copyConnection", "copyToken", "revealToken", "importCoWork",
   "discoverDesktop",
   "checkDesktopUpdate",
   "downloadDesktopUpdate",
@@ -123,6 +125,7 @@ export const mainOps = [
   "inspectNode",
   "checkRemoteDesktop",
   "upgradeRemoteDesktop",
+  "checkAgents", "installAgent",
   "checkGateway",
   "upgradeGateway",
   "checkVpb",
@@ -157,6 +160,13 @@ export const loginOps = ["init", "input", "tab", "clipboard", "code", "ack", "cl
 export type Operation = (typeof mainOps)[number] | (typeof loginOps)[number];
 export type GeneratedKey = { path: string; fingerprint: string };
 export type VpbUpdate = ComponentUpdate;
+export type AgentStatus = {
+  cli: import("vps-agent-gateway/protocol").CliId;
+  current: string;
+  latest: string;
+  managed: boolean;
+  wrapped?: boolean;
+};
 export type ComponentUpdate = {
   packages?: string[];
   current: string;
@@ -173,6 +183,9 @@ export interface Bridge {
     error?: string;
     id?: string;
     path?: string;
+    connection?: ConnectionInfo;
+    token?: string;
+    agents?: AgentStatus[];
     models?: string[];
     generated?: GeneratedKey;
     inventory?: Inventory;

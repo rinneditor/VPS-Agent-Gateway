@@ -66,6 +66,10 @@ export function validate(login: boolean, op: unknown, raw: unknown) {
     else {
       validId(a.id);
       keys = ["id"];
+      if (op === "copyConnection") {
+        keys.push("field");
+        check(["host", "username", "port", "identityFile"].includes(String(a.field)) && typeof a.field === "string");
+      }
       if (op === "deployNode") {
         const fields = ["gateway", "desktop", "account", "vpb"];
         keys.push(...fields);
@@ -97,6 +101,10 @@ export function validate(login: boolean, op: unknown, raw: unknown) {
           typeof a.apiKey === "string" && /^[!-~]{1,4096}$/.test(a.apiKey) &&
           typeof a.model === "string" && a.model.length <= 200, "API_CONFIG");
         if (op === "apiCreate") { validId(a.profile); keys.push("profile"); }
+      }
+      if (op === "installAgent") {
+        check(CLI_IDS.some(c => c === a.cli));
+        keys.push("cli");
       }
       if (op === "create") {
         validId(a.profile);

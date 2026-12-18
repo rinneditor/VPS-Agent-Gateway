@@ -56,6 +56,8 @@ export interface GuardPolicySummary {
 }
 
 export interface NodeInfoResponse {
+  nodeId?: string;
+  clientGrant?: ClientGrant;
   protocolVersion: typeof PROTOCOL_VERSION;
   gatewayVersion: string;
   buildId?: string;
@@ -69,6 +71,18 @@ export interface NodeInfoResponse {
 }
 
 export interface CodexApi { baseUrl: string; apiKey: string; model: string }
+/** Only public configuration travels back to a client. */
+export interface ApiSlot {
+  profile: string;
+  instanceId: string;
+  revision: string;
+  baseUrl: string;
+  model: string;
+}
+export type CodexApiDraft = Partial<CodexApi> & Pick<CodexApi, "baseUrl"> &
+  Partial<Pick<ApiSlot, "profile" | "instanceId" | "revision">>;
+export type CodexApiAction = "models" | "test" | "create" | "update";
+export interface CodexApiResult { models: string[]; slot?: ApiSlot }
 export interface CreateProfileRequest { cli: CliId }
 export interface ProfileRecord {
   instanceId?: string;
@@ -77,6 +91,7 @@ export interface ProfileRecord {
   createdAt: number;
 }
 export interface ProfileSummary extends ProfileRecord {
+  api?: ApiSlot;
   apiModel?: string;
   busy: boolean;
   activeRunIds: string[];
@@ -144,6 +159,7 @@ export type LoginStreamEvent =
 export interface RunImage { mediaType: ImageMediaType; dataBase64: string }
 export interface McpBridge { url: string; token: string; serverName?: string }
 export interface RunChatRequest {
+  apiBinding?: Pick<ApiSlot, "instanceId" | "revision">;
   runId?: string;
   profileId: string;
   sessionId?: string | null;
@@ -182,3 +198,67 @@ export type RunStreamEvent =
 export interface RunCancelResponse { status: "cancelling"; runId: string }
 export interface WorkspacesResponse { workspaces: string[] }
 export interface ErrorResponse { error: { code: string; message: string } }
+export const CLIENT_SCOPES = ["node:read", "runs:use", "profiles:manage", "native:use", "profiles:api"] as const;
+export type ClientScope = typeof CLIENT_SCOPES[number];
+export interface PairRequest {
+  version: 1; requestId: string; clientId: string; label: string; scopes: ClientScope[]; expectedNodeId?: string;
+}
+export interface Activation { requestId: string; nodeId: string; grantId: string }
+export interface ClientGrant { grantId: string; scopes: ClientScope[]; expiresAt: number }
+export interface PairResponse extends Activation, ClientGrant {
+  version: 1; clientId: string; token: string; activateBy: number;
+}
+export interface PairFailure { version: 1; requestId: string; error: { code: string; retryAfterSec?: number } }
+export interface ActiveGrant extends ClientGrant { nodeId: string; state: "active" }
+export interface RevokedGrant { grantId: string; state: "revoked" }
+export const PAIR_COMMAND = "node ~/.vag/bin/vag.mjs client pair --stdio";
+export const PAIR_LIMIT = 8192;
+export const pairId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{16,96}$/.test(id);
+export function validPairRequest(input: unknown): input is PairRequest {
+  const r = input as PairRequest;
+  return !!r && r.version === 1 && pairId(r.requestId) && pairId(r.clientId) &&
+    (r.expectedNodeId === undefined || pairId(r.expectedNodeId)) &&
+    typeof r.label === "string" && !!r.label.trim() && r.label.length <= 80 && !/[\x00-\x1f\x7f]/.test(r.label) &&
+    Array.isArray(r.scopes) && r.scopes.length > 0 && r.scopes.every(s => CLIENT_SCOPES.includes(s)) &&
+    new Set(r.scopes).size === r.scopes.length &&
+    Object.keys(r).every(k => ["version", "requestId", "clientId", "label", "scopes", "expectedNodeId"].includes(k));
+}
+
+export const NATIVE_CHANNEL = "vag-native-v1";
+export type NativePart = "role" | "executor";
+export type NativeVendor = { cli: "codex"; transport: "codex-exec-ws" } |
+  { cli: "claude-code"; transport: "claude-mcp-stdio" };
+export type NativeCapability = NativeVendor & {
+  remotePart: NativePart; cliVersion: string; available: boolean; reason?: string;
+  permissions: PermissionMode[]; features: string[];
+};
+export interface NativeCapabilities { version: 1; nodeId: string; bootId: string; adapters: NativeCapability[] }
+export interface NativeIdentity { nodeId: string; bootId: string; runId: string; bindingId: string }
+export type NativeCreate = NativeIdentity & { version: 1; permissionMode: PermissionMode; timeoutSec: number } & (
+  (NativeVendor & { remotePart: "role"; profileId: string; profileInstanceId: string; workspaceKey: string }) |
+  ({ remotePart: "executor"; vpsWorkspace: string; expectedWorkspaceKey?: string } &
+    ({ cli: "codex"; transport: "codex-exec-ws"; execAuthDigest: string } |
+     { cli: "claude-code"; transport: "claude-mcp-stdio" })));
+export type NativeStart = { message: string; model?: string; effort?: string; systemPrompt?: string;
+  execAuth?: string } | Record<string, never>;
+export type NativeReply = { requestId: string } & ({ decision: "approve" | "deny" } | { answers: string[] });
+export type NativeState = "prepared" | "attached" | "starting" | "ready" | "running" | "closing" |
+  "cancelling" | "completed" | "released" | "aborted" | "failed" | "unknown";
+export interface NativeLease extends NativeIdentity {
+  cleanupConfirmed?: boolean;
+  leaseId: string; state: NativeState; expiresAt: number; lastSeq: number; reason?: string; workspaceKey: string;
+}
+export type NativeInteraction = { type: "approval" | "question"; requestId: string; bindingId: string;
+  preview: string; options: string[]; expiresAt: number };
+export type NativeEvent = { runId: string; leaseId: string; seq: number } & (
+  | (NativeVendor & { type: "ready"; bindingId: string; workspaceKey: string; remotePart: NativePart;
+      permissionMode: PermissionMode; features: string[] })
+  | NativeInteraction
+  | Exclude<RunStreamEvent, { type: "completed" | "aborted" | "error" }>
+  | { type: "completed" | "released" | "aborted" | "failed" | "unknown"; reason?: string });
+
+export type PairBinding = Pick<PairResponse, "nodeId" | "clientId" | "requestId" | "grantId">;
+export type PairCommitState = "committed" | "rolled-back" | "unknown";
+export type PairRecovery =
+  | { phase: "staged" | "committing" | "committed" }
+  | { phase: "revoking" | "revoked"; reason: "PAIR_STORAGE" | "PAIR_FORBIDDEN" | "PAIR_CANCELLED" | "PAIR_NODE_CHANGED" };

@@ -5,14 +5,18 @@ import { check, Fault } from "./store";
 import { ssh, options, sshError, forward, Gateway } from "./tunnel";
 import { bindVpb, importVpb, poolFor } from "./vpb";
 import { probeRoute } from "./route";
+import { CLI_IDS } from "vps-agent-gateway/protocol";
+import type { AgentStatus } from "../shared";
+import agentScript from "./agent-cli.py";
 import script from "./initialize.py";
 import { newer, stable } from "./vpb-release";
 import account from "./desktop-account.py";
 
 declare const __VAG_PAYLOAD__: string;
 declare const __GATEWAY_VERSION__: string;
-type Step = "desktopVersions" | "desktopUpgrade" | "version" | "upgrade" | "inspect" | "gateway" | "desktop" | "account";
+type Step = "cliStatus" | "cliInstall" | "desktopVersions" | "desktopUpgrade" | "version" | "upgrade" | "inspect" | "gateway" | "desktop" | "account";
 const errors = [
+  "CLI_INSTALL", "CLI_CHANGED", "CLI_EXTERNAL", "CLI_NPM",
   "DESKTOP_MISSING", "DESKTOP_PLAN", "DESKTOP_APT", "DESKTOP_SUDO", "RDP_BUSY",
   "GATEWAY_MISSING", "GATEWAY_BUSY", "GATEWAY_RESTORED", "GATEWAY_RECOVERY",
   "DEPLOY_CHECK",
@@ -29,7 +33,17 @@ const errors = [
 export function setupScript(step: Step, expected = "") {
   if (step === "upgrade") check(stable.test("v" + expected) && stable.test("v" + __GATEWAY_VERSION__), "DEPLOY_CONFLICT");
   if (step === "desktopUpgrade") check(/^[a-f0-9]{64}$/.test(expected), "DEPLOY_CONFLICT");
-  return script
+  let source = script;
+  if (step === "cliStatus" || step === "cliInstall") {
+    source = source.replace("# AGENT_CLI_SOURCE", () => agentScript);
+    if (step === "cliInstall") {
+      const row = parseAgents(expected).find(a => a.managed && canInstallAgent(a));
+      check(row, "CLI_CHANGED");
+      source = source.replace("CLI_NAME", row.cli).replace("CLI_BEFORE", row.current).replace("CLI_TARGET", row.latest);
+    }
+    expected = "";
+  }
+  return source
     .replace("DESKTOP_DIGEST", step === "desktopUpgrade" ? expected : "")
     .replace("ACCOUNT_SOURCE", Buffer.from(account).toString("base64"))
     .replace("EXPECTED_VERSION", expected)
@@ -63,7 +77,7 @@ async function remote(node: NodeConfig, signal: AbortSignal, step: Step, expecte
           signal: lease ? AbortSignal.any([signal, lease.dead]) : signal,
           env,
           windowsHide: true,
-          timeout: step === "desktopVersions" || step === "version" || step === "inspect" ? 55000 : 1800000,
+          timeout: step === "cliStatus" || step === "desktopVersions" || step === "version" || step === "inspect" ? 55000 : 1800000,
           maxBuffer: 16384,
         },
         (err, out, stderr) => {
@@ -199,4 +213,37 @@ export async function manageRemoteDesktop(
   signal.throwIfAborted();
   check(await execute(node, signal, "desktopUpgrade", digest) === "OK", "DESKTOP_APT");
   return (await read()).update;
+}
+
+export function parseAgents(raw: string): AgentStatus[] {
+  const rows = JSON.parse(raw);
+  check(Array.isArray(rows) && rows.length <= CLI_IDS.length, "DEPLOY_CHECK");
+  return rows.map(row => {
+    check(row && CLI_IDS.includes(row.cli) && typeof row.managed === "boolean" &&
+      typeof row.current === "string" && typeof row.latest === "string" &&
+      (row.current === "" || row.current === "unknown" || stable.test("v" + row.current)) &&
+      (row.latest === "" || stable.test("v" + row.latest)), "DEPLOY_CHECK");
+    return { cli: row.cli, current: row.current, latest: row.latest, managed: row.managed, wrapped: row.wrapped === true };
+  });
+}
+export function canInstallAgent(row: AgentStatus) {
+  return row.managed && !!row.latest && (!row.current || newer("v" + row.latest, "v" + row.current));
+}
+export async function manageAgents(node: NodeConfig, signal: AbortSignal,
+  cli: AgentStatus["cli"] | undefined, confirm: (row: AgentStatus) => Promise<boolean>, execute = remote) {
+  const read = async () => {
+    const rows = parseAgents(await execute(node, signal, "cliStatus"));
+    check(CLI_IDS.every(id => rows.some(row => row.cli === id)), "DEPLOY_CHECK");
+    return rows;
+  };
+  const rows = await read();
+  if (!cli) return rows;
+  const row = rows.find(r => r.cli === cli);
+  check(row && canInstallAgent(row), "CLI_CHANGED");
+  check(await confirm(row), "DECLINED");
+  signal.throwIfAborted();
+  check(await execute(node, signal, "cliInstall", JSON.stringify([row])) === "OK", "CLI_INSTALL");
+  const after = await read();
+  check(after.some(r => r.cli === cli && r.current === row.latest), "CLI_CHANGED");
+  return after;
 }

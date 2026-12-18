@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Monitor, RefreshCw, Server, ShieldCheck, X } from "lucide-react";
-import type { ComponentUpdate, View } from "../../shared";
+import { Terminal, Monitor, RefreshCw, Server, ShieldCheck, X } from "lucide-react";
+import type { AgentStatus, ComponentUpdate, View } from "../../shared";
 
 const services = [
   { name: "VAG 服务端", icon: Server, check: "checkGateway", upgrade: "upgradeGateway", source: "Desktop 内置版" },
@@ -12,10 +12,27 @@ type Item = { missing?: boolean; update?: ComponentUpdate; message?: string };
 export function NodeUpdates({ view, close, errors, install }: {
   install: () => void; view: View; close: () => void; errors: Record<string, string>;
 }) {
+  const [agentsTab, setAgentsTab] = useState(false);
+  const [agents, setAgents] = useState<AgentStatus[]>([]);
+  const [note, setNote] = useState("");
   const [items, setItems] = useState<Record<number, Item>>({});
   const [busy, setBusy] = useState("");
   const id = view.config.id;
   const offline = view.state === "offline" && !view.rdp;
+  async function checkAgents(cli?: AgentStatus["cli"]) {
+    setBusy(cli ? "正在下载并验证 CLI…" : "正在检查节点和官方版本…");
+    setNote("");
+    try {
+      const result = await window.vag.call(cli ? "installAgent" : "checkAgents", cli ? { id, cli } : { id });
+      if (result.error === "DECLINED") return;
+      if (!result.agents) setNote(errors[result.error ?? ""] ?? "无法读取 CLI 版本，请重试。");
+      else {
+        setAgents(result.agents);
+        if (cli) setNote("已验证新版本。网关最多需要 30 秒刷新 CLI 列表。");
+      }
+    } catch { setNote("无法连接节点，请重试。"); }
+    finally { setBusy(""); }
+  }
   async function check(index?: number) {
     try {
       for (const [i, service] of services.entries()) {
@@ -46,6 +63,34 @@ export function NodeUpdates({ view, close, errors, install }: {
           <button className="icon" disabled={!!busy} title="关闭" onClick={close}><X /></button>
         </header>
         <div className="initMachine"><b>{view.config.name}</b><small>{view.config.sshAlias}</small></div>
+        <div className="segments agentTabs" role="group" aria-label="更新分类">
+          {["节点服务", "Agent CLI"].map((label, i) => (
+            <button key={label} className={agentsTab === !!i ? "active" : ""} aria-pressed={agentsTab === !!i}
+              disabled={!!busy} onClick={() => {
+                setAgentsTab(!!i);
+                if (i && !agents.length) void checkAgents();
+              }}>{label}</button>
+          ))}
+        </div>
+        {agentsTab ? <>
+          {agents.map(row => {
+            const title = { codex: "Codex CLI", "claude-code": "Claude Code", antigravity: "Antigravity CLI" }[row.cli];
+            const canInstall = row.managed && row.latest && (!row.current ||
+              row.latest.localeCompare(row.current, "en", { numeric: true }) > 0);
+            return <div key={row.cli} className="vpbVersions nodeUpdate">
+              <div><Terminal size={17} /><b>{title}</b>
+                {canInstall ? <button className="primary" disabled={!!busy || !offline}
+                  onClick={() => checkAgents(row.cli)}>{row.current ? "更新至 " : "安装 "}{row.latest}</button>
+                  : <span>{!row.managed ? "外部管理" : !row.latest ? "版本源不可用" :
+                    row.latest === row.current ? "已是最新" : "当前版本较新"}</span>}
+              </div>
+              <small>{!row.current ? "未安装" : row.current === "unknown" ? "版本未识别" : "当前 " + row.current}
+                {row.latest && " · 官方 " + row.latest}{row.wrapped && " · 保留原有入口"}</small>
+            </div>;
+          })}
+          {busy && <div className="initTrack" aria-hidden="true" />}
+          <small role="status">{busy || note || (offline ? "由节点上的 SSH 用户安装，不会自动登录。" : "请先断开节点，再安装或更新 CLI。")}</small>
+        </> : <>
         {services.map(({ name, icon: Icon, source }, i) => {
           const { update, message, missing } = items[i] ?? {};
           const available = update?.kind === "stable";
@@ -75,8 +120,9 @@ export function NodeUpdates({ view, close, errors, install }: {
         })}
         <small role="status">{busy || (!offline ? "检查已完成。如需更新，请先断开此节点。" :
           "每次只更新所选组件，服务可能短暂重启。")}</small>
+        </>}
         <div className="right">
-          <button className="plain" disabled={!!busy} onClick={() => check()}><RefreshCw />重新检查</button>
+          <button className="plain" disabled={!!busy} onClick={() => agentsTab ? checkAgents() : check()}><RefreshCw />重新检查</button>
           <button disabled={!!busy} onClick={close}>完成</button>
         </div>
       </section>
