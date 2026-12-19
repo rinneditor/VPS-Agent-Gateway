@@ -1,7 +1,7 @@
 import { GatewayError } from "../security/guard.js";
-import type { Profile } from "../security/profiles.js";
+import { readCliApi, type Profile } from "../security/profiles.js";
 import { array, authStatus, commandFor, detect, emitDelta, emitUsage, httpBridge, loginViaPty,
-  parseRecord, record, streamRun, string, withRunFiles } from "./common.js";
+  parseRecord, record, redactRunSink, streamRun, string, withRunFiles } from "./common.js";
 import type { CliRunner, JsonRecord, RunnerOptions, RunSink } from "./common.js";
 import { capture, spawnManaged } from "./process.js";
 
@@ -113,11 +113,17 @@ export function claudeRunner(opts: RunnerOptions): CliRunner {
           ] } }) + "\n";
         }
         const command = commandFor(opts, profile, BIN, args, ctx.signal);
+        const api = profile.cli === "claude-code" ? await readCliApi(profile, "claude-code") : undefined;
+        if (api) {
+          command.env.ANTHROPIC_BASE_URL = api.baseUrl;
+          command.env.ANTHROPIC_API_KEY = api.apiKey;
+          command.env.ANTHROPIC_MODEL = api.model;
+        }
         if (req.workspaceMode !== "vps-workspace" && req.mcpBridge) {
           command.env.MCP_TOOL_TIMEOUT = "930000";
           command.env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT = "930000";
         }
-        await streamRun(execute, { ...command, cwd: ctx.cwd, input }, ctx.sink, createClaudeParser);
+        await streamRun(execute, { ...command, cwd: ctx.cwd, input }, redactRunSink(ctx.sink, api?.apiKey), createClaudeParser);
       }).catch((error: unknown) => {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") {
           throw new GatewayError(503, "CLI_UNAVAILABLE", "Claude Code is unavailable.");

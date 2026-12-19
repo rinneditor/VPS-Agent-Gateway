@@ -303,7 +303,9 @@ test("desktop install masks package starts, rolls back both INIs after a failed 
   const fingerprint = "ac".repeat(32);
   const ready: DesktopStatus = { protocol: "rdp", listenHost: "127.0.0.1", port: RDP_PORT,
     status: "ready", installed: true, ready: true, certificateFingerprint: fingerprint };
-  const install = () => configureDesktopSystem({ username: "desktop-fixture", homedir: home }, vagHome, false, {}, {
+  const milestones: string[] = [];
+  const install = () => configureDesktopSystem({ username: "desktop-fixture", homedir: home }, vagHome, false,
+    { report: line => milestones.push(line) }, {
     xrdpIni, sesmanIni,
     probe: async () => {
       assert.ok(active);
@@ -348,6 +350,9 @@ test("desktop install masks package starts, rolls back both INIs after a failed 
           return result();
         case "/usr/bin/env":
           assert.ok(masked);
+          assert.deepEqual(args.slice(3, 7), ["DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install", "-y"]);
+          for (const pkg of ["xrdp", "xorgxrdp", "xfce4-session", "dbus-x11", "xfwm4", "xauth"])
+            assert.ok(args.includes(pkg));
           assert.ok(args.includes("--no-install-recommends"));
           events.push("apt-install");
           installed = true;
@@ -375,6 +380,8 @@ test("desktop install masks package starts, rolls back both INIs after a failed 
   });
 
   await assert.rejects(install(), /Could not restart xrdp/);
+  assert.deepEqual(milestones, ["Installing the XFCE and xrdp packages.", "VAG_DESKTOP_APT_UPDATED", "VAG_DESKTOP_APT_INSTALLED"]);
+  milestones.length = 0;
   assert.deepEqual(events, ["mask", "apt-update", "apt-install", "disable", "replace xrdp.ini", "replace sesman.ini",
     "unmask", "restart", "stop", "replace sesman.ini", "replace xrdp.ini"]);
   assert.equal(active, false);
@@ -392,4 +399,5 @@ test("desktop install masks package starts, rolls back both INIs after a failed 
   events.length = 0;
   assert.deepEqual(await install(), ready);
   assert.deepEqual(events, []);
+  assert.ok(!milestones.some(line => line.includes("APT_")));
 });

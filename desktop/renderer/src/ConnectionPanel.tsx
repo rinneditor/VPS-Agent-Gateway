@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Eye, EyeOff, X } from "lucide-react";
+import { Copy, X } from "lucide-react";
 import type { ConnectionInfo, NodeConfig } from "../../shared";
 
 const fields = [["host", "SSH 主机"], ["port", "SSH 端口"], ["username", "SSH 登录名"], ["identityFile", "私钥路径"]] as const;
@@ -13,7 +13,6 @@ const messages: Record<string, string> = {
 
 export function ConnectionPanel({ node, close, errors }: { node: NodeConfig; close: () => void; errors: Record<string, string> }) {
   const [info, setInfo] = useState<ConnectionInfo>();
-  const [token, reveal] = useState("");
   const [busy, setBusy] = useState("");
   const [note, say] = useState("");
   const id = node.id;
@@ -24,28 +23,19 @@ export function ConnectionPanel({ node, close, errors }: { node: NodeConfig; clo
       if (r.connection) setInfo(r.connection);
       else say(errors[r.error ?? ""] || "无法解析 SSH 配置。");
     }).catch(() => { if (active) say("无法读取连接信息。"); });
-    const hide = () => reveal("");
     const escape = (e: KeyboardEvent) => { if (e.key === "Escape" && !document.querySelector(".connectionPanel[aria-busy=true]")) close(); };
-    window.addEventListener("blur", hide);
     window.addEventListener("keydown", escape);
-    return () => { active = false; window.removeEventListener("blur", hide); window.removeEventListener("keydown", escape); };
+    return () => { active = false; window.removeEventListener("keydown", escape); };
   }, [id]);
-  useEffect(() => {
-    if (!token) return;
-    const timer = setTimeout(() => reveal(""), 15000);
-    return () => clearTimeout(timer);
-  }, [token]);
-  async function run(op: "copyToken" | "copyConnection" | "importCoWork" | "revealToken", field?: string) {
-    reveal("");
+  async function run(op: "copyToken" | "copyConnection" | "importCoWork", field?: string) {
     setBusy(op);
     say(op === "importCoWork" ? "正在读取令牌，请在 CoWork 中确认导入。" : "正在读取…");
     try {
       const r = await window.vag.call(op, field ? { id, field } : { id });
       if (!r.ok) return say(messages[r.error ?? ""] || errors[r.error ?? ""] || "操作失败，请检查 SSH 连接。");
-      if (r.token && document.hasFocus()) reveal(r.token);
       say(op === "importCoWork" ? "已导入 CoWork，首次连接请核对主机指纹。" :
         op === "copyToken" ? "令牌已复制，60 秒后清除当前剪贴板中的令牌。" :
-        op === "revealToken" ? "令牌将在 15 秒后或切换窗口时隐藏。" : "已复制。");
+        "已复制。");
     } catch { say("操作失败，请重试。"); }
     finally { setBusy(""); }
   }
@@ -57,12 +47,11 @@ export function ConnectionPanel({ node, close, errors }: { node: NodeConfig; clo
         return <div key={field}><span>{label}</span><code title={String(value ?? "")}>{value ?? (!info ? "—" : info.ambiguous ? "多把密钥，请手动选择" : "默认密钥 / ssh-agent")}</code>
           <button className="icon" title={"复制" + label} disabled={!value || !!busy} onClick={() => run("copyConnection", field)}><Copy /></button></div>;
       })}
-      <div><span>VAG Token</span><code>{token || "••••••••••••••••"}</code>
-        <button className="icon" title={token ? "隐藏令牌" : "显示令牌"} disabled={!!busy} onClick={() => token ? reveal("") : run("revealToken")}>{token ? <EyeOff /> : <Eye />}</button>
+      <div><span>VAG Token</span><code>••••••••••••••••</code>
         <button className="icon" title="复制 VAG Token" disabled={!!busy} onClick={() => run("copyToken")}><Copy /></button></div>
-      <p role="status">{note || "VAG Token 用于访问此节点的网关。导入时无需复制令牌，请先打开 CoWork。"}</p>
+      <p role="status">{note || "VAG Token 仅用于连接节点。导入前请打开 CoWork，无需手动复制。"}</p>
     </div>
-    <div className="right"><button disabled={!!busy} onClick={() => run("copyToken")}>复制 VAG Token</button>
+    <div className="right">
       <button className="primary" disabled={!!busy || !info} onClick={() => run("importCoWork")}>导入 CoWork</button></div>
   </section></div>;
 }

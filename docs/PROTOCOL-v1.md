@@ -8,12 +8,14 @@
 | --- | --- | --- |
 | `GET /v1/info` | 空 | `NodeInfoResponse`，包含协议和网关版本、时区、CLI 能力、`profiles: string[]`、浏览器状态、原生桌面状态与防护参数 |
 | `GET /v1/profiles` | 空 | `{ profiles: ProfileSummary[] }`，含槽位元数据、占用状态、活跃运行 ID 和缓存状态 |
+| `GET /v1/api-roles` | 空 | `{ slots: ApiSlot[] }`，只返回当前授权拥有的脱敏 API 槽位 |
 | `POST /v1/profiles/{id}` | `{ cli }`，CLI 为 `claude-code`、`codex` 或 `antigravity` | `201`，`ProfileRecord` 含 `id`、`cli`、`createdAt`。同 ID 和 CLI 重试会返回原记录 |
 | `GET /v1/profiles/{id}/auth` | 空 | `ProfileAuthStatus`，状态为 `authenticated`、`unauthenticated`、`expired` 或 `unknown`，可含脱敏 `accountHint`、`updatedAt`、`detail` |
 | `POST /v1/codex-api/models` | `{ baseUrl?, apiKey }`，或带已保存槽位的 `profile, instanceId, revision` | `{ models: string[] }`。配对客户端只访问获准根地址，拒绝重定向和 URL 内凭据 |
 | `POST /v1/codex-api/test` | `{ baseUrl?, apiKey, model }`，或带槽位绑定 | `{ models: [] }`。只在用户明确点击时发送一条短 Responses 请求 |
 | `POST /v1/codex-api/create` | `{ profile, baseUrl?, apiKey, model }` | `201`，返回无密钥的 `{ models: [], slot: ApiSlot }`。重名和未获准地址拒绝 |
 | `POST /v1/codex-api/update` | `{ profile, instanceId, revision, baseUrl?, model, apiKey? }` | `{ models: [], slot: ApiSlot }`。地址变化必须提供新 Key，成功后生成新 revision |
+| `POST /v1/api-roles/{codex|claude-code}/{models,test,create,update}` | 同上，带 `cli` 的通用 API 角色协议 | Claude Code 使用 Anthropic Messages，Codex 使用 Responses。也接受 `/v1/claude-api/*` 兼容别名 |
 | `POST /v1/profiles/{id}/logout` | 空或 `{ clearBrowserCache? }` | `{ status: "logged_out", profileId, clearedBrowserCache }`。清除该槽位的 CLI 凭据 |
 | `DELETE /v1/profiles/{id}` | 空 | `{ status: "deleted", profileId }`。等待该槽位的活跃进程和授权盒退出后清理目录 |
 | `POST /v1/browser/start` | `{ profileId, idleTimeoutSec? }` | `{ status: "running", profileId, width, height, expiresAt }` |
@@ -32,6 +34,10 @@
 槽位 ID 以字母或数字开头，后续可含下划线和连字符，长度最多 64，且须避开系统保留名。
 
 四个 Codex 接口操作中，`baseUrl` 省略或为空字符串均使用 `CODEX_DEFAULT_API`（`https://api.openai.com/v1`）。配对请求仍须匹配管理员允许的根地址。自定义接口需在每次操作中显式传入原前缀。若目标改变，旧 Key 不能沿用。仅填写 Key 不触发网页登录。
+
+Claude Code API 角色默认使用 `https://api.anthropic.com`，请求适配为 Anthropic Messages `/v1/messages` 和模型 `/v1/models`。`VAG_CLIENT_CODEX_API_URLS` 与 `VAG_CLIENT_CLAUDE_API_URLS` 分别控制两类角色的地址允许列表。
+
+Desktop 的服务连接可以使用各自的官方默认地址。配置任一允许列表后，两个 Agent 的自定义地址都必须分别获准。全部列表均未配置时，仅管理端旧 Codex 接口保留原有自定义地址兼容行为。配对客户端始终按各自允许列表校验，包括官方地址。地址被移出允许列表后，原槽位仍可读取、换址或空闲删除，不能继续向该地址发起测试、核验或运行。
 
 ## 原生 RDP 桌面
 
@@ -62,7 +68,11 @@
 
 ## 槽位生命周期
 
-`GET /v1/profiles` 每项含 `id`、`cli`、`createdAt`、`busy`、`activeRunIds`、`hasBrowserCache`。`busy` 表示有在途槽位操作。`activeRunIds` 只包含 API 当前跟踪的运行。`hasBrowserCache` 表示有效的 `chrome/` 目录非空。
+`GET /v1/profiles` 每项含 `id`、`cli`、`createdAt`、`busy`、`activeRunIds`、`hasBrowserCache`。`busy` 表示有在途槽位操作。`activeRunIds` 只包含 API 当前跟踪的运行。`hasBrowserCache` 表示账号槽位的有效浏览器缓存目录非空。
+
+`authType` 是可选的 `account` 或 `api`。旧网关未提供时，出现 `api` 或 `apiModel` 即按 API 槽位处理。旧客户端仍可读取 `apiModel` 和原有账号字段。API 槽位不返回账号绑定，不能启动授权浏览器、执行网页登录或清理浏览器缓存。管理端保留旧版接口路径。账号绑定仅对具备相应权限的配对客户端返回。
+
+VAG Desktop 在同一登录窗口中选择位置，默认使用 `remote-browser`，也可显式选择 `client-proxy`。CW 单独使用 `client-browser`、`accountBinding` 和 `loginId` 回调，无需安装 Desktop。两端均不得自动改用其他登录位置。
 
 `logout` 在槽位空闲时关闭该槽位的授权盒并清除原生凭据。默认清空浏览器缓存，传 `{ clearBrowserCache: false }` 保留缓存。`clearedBrowserCache` 表示本次是否执行缓存清理。活跃运行或登录期间返回 `409 PROFILE_BUSY`。槽位、工作目录和会话文件保留，重新授权可沿用原槽位 ID。
 
@@ -250,11 +260,11 @@ for await (const event of client.run(request, abort.signal)) {
 
 | 能力 | 语义 |
 | --- | --- |
-| `idle-delete` | 新建槽位及列表记录返回 `instanceId`，旧槽位按既有创建时间派生兼容值。调用 `POST /v1/profiles/{id}/delete-if-idle`，请求体为 `{ instanceId }`。同一槽位互斥区内核验实例和占用，冲突时返回 409，不中止现有作业。成功响应与原 DELETE 一致 |
+| `idle-delete` | 新建槽位及列表记录返回 `instanceId`，旧槽位按既有创建时间派生兼容值。调用 `POST /v1/profiles/{id}/delete-if-idle`，账号请求体为 `{ instanceId }`，API 请求体为 `{ instanceId, revision }`。同一槽位互斥区内核验实例和占用，冲突时返回 409，不中止现有作业。成功响应与原 DELETE 一致 |
 | `browser-session` | 客户端为本轮远端登录随机生成 32 至 64 个字母、数字、下划线或连字符，通过 `X-Vag-Browser-Session` 在浏览器启动、画面、输入、切签、剪贴板、停止及远端登录时携带。授权盒存在时，标识不同或缺失返回 409。标识只保存在内存，无此标识的旧会话继续按旧协议使用 |
 | `strict-auth` | AGY 要求明确登录标志或已识别的用量响应。Codex 状态命令结果不明时，凭据文件存在也返回 `unknown`。结果不明不能视作登录成功 |
 
-SDK 调用 `client.deleteIdleProfile(id, instanceId, signal)`，条件失败时不得自动降级到原有强制删除。调用 `client.withBrowserSession(randomUUID())` 获得本轮专用客户端，用它执行所有相关调用。浏览器会话标识防止控制请求串到另一轮，不能代替网关 Bearer 鉴权或隔离持有同一令牌的管理员。原有 DELETE 仍能强制结束任务和删除槽位。
+SDK 删除账号时调用 `client.deleteIdleProfile(id, instanceId, signal)`，删除 API 时追加第四个参数 `revision`。条件失败时不得自动降级到原有强制删除。调用 `client.withBrowserSession(randomUUID())` 获得本轮专用客户端，用它执行所有相关调用。浏览器会话标识防止控制请求串到另一轮，不能代替网关 Bearer 鉴权或隔离持有同一令牌的管理员。原有 DELETE 仍能强制结束任务和删除槽位。
 
 从 `vps-agent-gateway/rdp` 导入 `probeRdpTlsFingerprint({ port, timeoutMs, signal })`，仅在 Node 主进程运行。函数在本机回环转发端口完成 X.224 与 TLS，返回证书 DER 的 SHA-256 小写十六进制。应用须另行核对 API 和已确认的信任记录。
 

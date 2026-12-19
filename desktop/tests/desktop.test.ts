@@ -1,4 +1,6 @@
 import test, { type TestContext } from "node:test";
+import "./profiles.test";
+import "./deployment.test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1040,7 +1042,7 @@ test("fresh initialization verifies all steps and reuses ready components on ret
       steps.push(k);
       if (k === "desktop" && steps.length === 2) throw new Fault("DEPLOY_DESKTOP");
       state[k] = "ready";
-      return "OK";
+      return k === "desktop" ? "APT_OK" : "OK";
     },
     accelerate: async () => {
       steps.push("vpb");
@@ -1062,7 +1064,7 @@ test("fresh initialization verifies all steps and reuses ready components on ret
   );
   const result = await deployNode(node, signal, { ...full, gateway: false }, () => {}, api);
   assert.equal(result.account, "ready");
-  assert.deepEqual(steps, ["gateway", "desktop", "desktop", "account", "vpb", "verify"]);
+  assert.deepEqual(steps, ["gateway", "desktop", "desktop", "verify", "account", "vpb", "verify"]);
 });
 test("initialization rejects unexpected output, incomplete verification and cancellation", async () => {
   const signal = new AbortController();
@@ -1335,10 +1337,11 @@ test("desktop discovery coalesces, closes its tunnel and never guesses on failur
       },
       () => ({
         async refresh() { if (status === "offline") throw Error("offline"); },
-        async request() { return { desktop: { status } }; },
+        async request() { return { desktop: { status, installed: true, ready: true, protocol: "rdp",
+          port: 3389, listenHost: "127.0.0.1", certificateFingerprint: "a".repeat(64) } }; },
       }) as unknown as Gateway);
     await Promise.all([m.discoverDesktop(), m.discoverDesktop()]);
-    assert.equal(m.view.desktopAvailable, status === "offline" ? undefined : status !== "unconfigured");
+    assert.equal(m.view.desktopAvailable, status === "offline" ? undefined : status === "ready");
     assert.equal(m.view.state, "offline");
     assert.equal(opened, 1);
     assert.equal(closed, 1);
@@ -1443,15 +1446,24 @@ test("update download reports actual bytes before verification and removes cance
   }
 });
 
-test("Codex API IPC is restricted to main window, selected node and validated fields", () => {
+test("API roles are CLI-scoped, binding-checked and never treated as browser login", () => {
   const args = { id: node.id, baseUrl: "http://127.0.0.1:49293/v1", apiKey: "fixture", model: "demo" };
-  for (const op of ["apiModels", "apiTest", "apiCreate"]) {
-    const input = op === "apiCreate" ? { ...args, profile: "api-test" } : args;
+  for (const op of ["apiModels", "apiTest", "apiCreate", "apiUpdate"]) {
+    const input = op === "apiCreate" ? { ...args, profile: "api-test" } : op === "apiUpdate"
+      ? { ...args, profile: "api-test", instanceId: "instance", revision: "revision" } : args;
     assert.deepEqual(validate(false, op, input), input);
     assert.throws(() => validate(true, op, input));
     assert.throws(() => validate(false, op, { ...input, apiKey: "bad\nkey" }));
     assert.throws(() => validate(false, op, { ...input, extra: true }));
   }
+  const bound = { id: node.id, cli: "claude-code", profile: "api-test", baseUrl: args.baseUrl, model: args.model,
+    instanceId: "instance", revision: "revision" };
+  assert.deepEqual(validate(false, "apiModels", bound), bound);
+  assert.deepEqual(validate(false, "apiTest", bound), bound);
+  const deleted = { id: node.id, profile: "api-test", instanceId: "instance", revision: "revision", confirmation: "api-test" };
+  assert.deepEqual(validate(false, "apiDelete", deleted), deleted);
+  assert.throws(() => validate(false, "apiDelete", { ...deleted, confirmation: "wrong" }));
+  assert.throws(() => validate(false, "apiDelete", { ...deleted, revision: undefined }));
 });
 
 import { manageAgents, parseAgents, setupScript as agentSetup } from "../electron/initialize";
@@ -1508,7 +1520,8 @@ test("clipboard expiry preserves later content and limits token IPC", async () =
   await copy.copy("fixture");
   await copy.clear();
   assert.equal(value, "");
-  for (const op of ["copyToken", "revealToken", "importCoWork", "connectionInfo"]) {
+  assert.throws(() => validate(false, "revealToken", { id: "one" }), /DENIED/);
+  for (const op of ["copyToken", "importCoWork", "connectionInfo"]) {
     validate(false, op, { id: "one" });
     assert.throws(() => validate(true, op, { id: "one" }));
     assert.throws(() => validate(false, op, { id: "one", token: "fixture" }));

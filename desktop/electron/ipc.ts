@@ -1,6 +1,7 @@
 import { setupOptions } from "./vpb-bootstrap";
 import { keyLabel } from "./keypair";
 import { mainOps, loginOps } from "../shared";
+import { apiOps, validGeneration, validModel } from "../profiles";
 import { BROWSER_KEYS, CLI_IDS } from "vps-agent-gateway/protocol";
 import { check, validId } from "./store";
 export function validate(login: boolean, op: unknown, raw: unknown) {
@@ -10,7 +11,10 @@ export function validate(login: boolean, op: unknown, raw: unknown) {
   const a = raw as Record<string, unknown>;
   let keys: string[] = [];
   if (login) {
-    if (op === "input") {
+    if (op === "begin") {
+      keys = ["mode"];
+      check(a.mode === "remote-browser" || a.mode === "client-proxy");
+    } else if (op === "input") {
       keys = ["type"];
       if (a.type === "click" || a.type === "wheel") {
         keys.push("x", "y");
@@ -99,12 +103,31 @@ export function validate(login: boolean, op: unknown, raw: unknown) {
         check(Number.isSafeInteger(a.startedAt));
         keys.push("runId", "startedAt");
       }
-      if (op === "apiModels" || op === "apiTest" || op === "apiCreate") {
-        keys.push("baseUrl", "apiKey", "model");
-        check(typeof a.baseUrl === "string" && a.baseUrl.length <= 1024 &&
-          typeof a.apiKey === "string" && /^[!-~]{1,4096}$/.test(a.apiKey) &&
-          typeof a.model === "string" && a.model.length <= 200, "API_CONFIG");
-        if (op === "apiCreate") { validId(a.profile); keys.push("profile"); }
+      if (apiOps.some(action => action === op)) {
+        const cli = a.cli === undefined ? "codex" : a.cli;
+        check(cli === "codex" || cli === "claude-code", "API_CONFIG");
+        keys.push("cli");
+        const bound = op === "apiUpdate" || op === "apiDelete" || (op !== "apiCreate" && a.profile !== undefined);
+        if (op === "apiCreate" || bound) {
+          keys.push("profile");
+          validId(a.profile);
+        }
+        if (bound) {
+          keys.push("instanceId", "revision");
+          check(validGeneration(a.instanceId) && validGeneration(a.revision), "API_CONFIG");
+        }
+        if (op === "apiDelete") {
+          keys.push("confirmation");
+          check(a.confirmation === a.profile, "API_CONFIG");
+        } else {
+          keys.push("baseUrl", "model", "apiKey");
+          check(typeof a.baseUrl === "string" && a.baseUrl.length <= 1024 &&
+            (validModel(cli, a.model) || (op === "apiModels" && a.model === "")), "API_CONFIG");
+          if (!bound || a.apiKey !== undefined) {
+            check(typeof a.apiKey === "string" && (cli === "codex" ? /^[!-~]{1,4096}$/ : /^[!-~]{8,16384}$/).test(a.apiKey),
+              "API_CONFIG");
+          }
+        }
       }
       if (op === "installAgent") {
         check(CLI_IDS.some(c => c === a.cli));
@@ -115,7 +138,7 @@ export function validate(login: boolean, op: unknown, raw: unknown) {
         check(CLI_IDS.some((c) => c === a.cli));
         keys.push("profile", "cli");
       }
-      if (["remote", "proxy", "auth", "delete", "logout", "clear"].includes(op)) {
+      if (["login", "remote", "proxy", "auth", "delete", "logout", "clear"].includes(op)) {
         keys.push("key");
         check(typeof a.key === "string" && /^[\w-]{1,64}:[\w-]{1,64}$/.test(a.key));
         if (op === "delete") {

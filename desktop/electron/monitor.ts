@@ -1,6 +1,9 @@
 import { VagClientError } from "vps-agent-gateway/client";
-import type { CliId, ProfileSummary } from "vps-agent-gateway/protocol";
+import type { CliId, CodexApiDraft, ProfileSummary } from "vps-agent-gateway/protocol";
 import { profileKey, type View, type NodeConfig } from "../shared";
+import { isApiProfile, publicAuth, publicInfo, publicProfile, publicRun, supportsApi, validModel, type ApiOperation } from "../profiles";
+import { desktopIssue } from "../deployment";
+import { ready } from "./rdp";
 import { probeRoute } from "./route";
 import { forward, Gateway } from "./tunnel";
 import { check, Fault } from "./store";
@@ -46,6 +49,12 @@ export class Monitor {
     this.view.desktopAvailable = installed;
     this.onDesktop?.(installed);
   }
+  private desktopStatus(info: NonNullable<View["info"]>) {
+    if (!info.desktop) return;
+    let available = false;
+    try { available = !desktopIssue(this.view.deployment) && !!ready(info.desktop); } catch { /* not ready */ }
+    this.setDesktop(available);
+  }
   cancelDiscovery() {
     this.discovery?.abort();
   }
@@ -61,7 +70,7 @@ export class Monitor {
         await gateway.refresh();
         const info = await gateway.request((c, s) => c.info(s));
         if (!signal.aborted && info.desktop && this.view.desktopAvailable === undefined) {
-          this.setDesktop(info.desktop.status !== "unconfigured");
+          this.desktopStatus(info);
           this.notify();
         }
       } finally {
@@ -150,22 +159,23 @@ export class Monitor {
   private async timedRuns(g: Gateway) {
     const start = performance.now();
     const { runs } = await g.request((c, s) => c.listRuns(s));
-    return { runs, gatewayMs: Math.max(1, Math.round(performance.now() - start)) };
+    return { runs: runs.map(publicRun), gatewayMs: Math.max(1, Math.round(performance.now() - start)) };
   }
   private async load(g: Gateway) {
     const revision = ++this.revision;
-    const [info, { profiles }, { runs, gatewayMs }] = await Promise.all([
+    const [info, listed, { runs, gatewayMs }] = await Promise.all([
       g.request((c, s) => c.info(s)),
       g.request((c, s) => c.listProfiles(s)),
       this.timedRuns(g),
     ]);
     g.signal.throwIfAborted();
     check(this.link === g && revision === this.revision, "DISCONNECTED");
+    const profiles = listed.profiles.map(publicProfile);
     const auth = Object.fromEntries(
-      Object.entries(this.view.auth).filter(([k]) => profiles.some((p) => profileKey(p) === k)),
+      Object.entries(this.view.auth).filter(([k]) => profiles.some((p) => !isApiProfile(p) && profileKey(p) === k)),
     );
-    if (info.desktop) this.setDesktop(info.desktop.status !== "unconfigured");
-    Object.assign(this.view, { info, profiles, runs, auth, gatewayMs, last: Date.now(), error: undefined });
+    this.desktopStatus(info);
+    Object.assign(this.view, { info: publicInfo(info), profiles, runs, auth, gatewayMs, last: Date.now(), error: undefined });
     this.mark(runs);
     this.notify();
   }
@@ -281,22 +291,27 @@ export class Monitor {
     check(this.link && this.view.state === "online", "DISCONNECTED");
     return this.link;
   }
+  account(key: string) {
+    const p = unchanged(this.view.profiles ?? [], key);
+    check(!isApiProfile(p), "API_CONFIGURED");
+    return p;
+  }
   async verify(key: string) {
     const pending = this.checking.get(key);
     if (pending) return pending;
     const g = this.gateway;
     check(this.checking.size < 2, "PROFILE_BUSY");
-    const p = unchanged(this.view.profiles ?? [], key);
+    const p = this.account(key);
     delete this.view.auth[key];
     this.notify();
     const checkAuth = g
       .request((c, s) => c.authStatus(p.id, s))
       .then(async (auth) => {
         const result = await g.request((c, s) => c.listProfiles(s));
-        unchanged(result.profiles, key);
+        check(!isApiProfile(unchanged(result.profiles, key)), "API_CONFIGURED");
         if (this.link === g) {
-          this.view.profiles = result.profiles;
-          this.view.auth[key] = auth;
+          this.view.profiles = result.profiles.map(publicProfile);
+          this.view.auth[key] = publicAuth(auth);
           this.notify();
         }
       })
@@ -312,7 +327,7 @@ export class Monitor {
     const row = unchanged(this.view.profiles!, key);
     const b = this.view.info!.browser;
     check(
-      !row.busy && !row.activeRunIds.length && (b.status === "stopped" || b.profileId !== row.id),
+      !row.busy && !row.activeRunIds.length && (!b || b.status === "stopped" || b.profileId !== row.id),
       "PROFILE_BUSY",
     );
     return row;
@@ -325,6 +340,7 @@ export class Monitor {
         return;
       }
       const p = await this.idle(key);
+      check(!isApiProfile(p), "API_CONFIGURED");
       if (action === "delete") {
         check(p.instanceId && this.view.info?.capabilities?.includes("idle-delete"), "NEED_UPDATE");
         await g.request((c, s) => c.deleteIdleProfile(p.id, p.instanceId!, s), true);
@@ -335,6 +351,39 @@ export class Monitor {
       if (action !== "clear") delete this.view.auth[key];
     } finally {
       if (g === this.link) await this.load(g);
+    }
+  }
+  async api(op: ApiOperation, a: Record<string, unknown>) {
+    const g = this.gateway;
+    const cli = a.cli === "claude-code" ? "claude-code" : "codex";
+    const profile = a.profile as string | undefined;
+    const instanceId = a.instanceId as string | undefined;
+    const revision = a.revision as string | undefined;
+    if (profile && op !== "apiCreate") {
+      const row = await this.idle(profile + ":" + instanceId);
+      check(row.api && row.api.cli === cli && row.api.instanceId === instanceId &&
+        row.api.revision === revision, "API_CHANGED");
+    }
+    check(supportsApi(this.view.info, cli), "API_UPGRADE");
+    try {
+      if (op === "apiDelete") {
+        check(this.view.info?.capabilities?.includes("idle-delete") && profile && instanceId && revision, "NEED_UPDATE");
+        await g.request((c, signal) => c.deleteIdleProfile(profile, instanceId, signal, revision), true);
+        return [];
+      }
+      const action = op === "apiModels" ? "models" : op === "apiTest" ? "test" : op === "apiCreate" ? "create" : "update";
+      const draft: CodexApiDraft = { baseUrl: String(a.baseUrl), model: String(a.model) };
+      if (a.apiKey !== undefined) draft.apiKey = String(a.apiKey);
+      if (profile) draft.profile = profile;
+      if (instanceId && revision) Object.assign(draft, { instanceId, revision });
+      const result = await g.request((client, signal) => cli === "codex"
+        ? client.codexApi(action, draft, signal)
+        : client.claudeApi(action, draft, signal), action !== "models");
+      return action === "models" ? result.models.filter(m => validModel(cli, m) &&
+        (!draft.apiKey || !m.includes(draft.apiKey))).slice(0, 1000) : [];
+    } finally {
+      if (g === this.link && (op === "apiCreate" || op === "apiUpdate" || op === "apiDelete"))
+        await this.load(g);
     }
   }
   async cancel(id: string, startedAt: number) {

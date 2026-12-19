@@ -1,10 +1,10 @@
 import type {
   ActiveRunInfo,
-  NodeInfoResponse,
   ProfileAuthStatus,
   ProfileSummary,
   BrowserStreamEvent,
 } from "vps-agent-gateway/protocol";
+import { apiOps, type DesktopInfo } from "./profiles";
 
 export type ProxyMode = "direct" | "desktop" | "all" | "vpb" | "vpb-desktop";
 export type VpbProtocol = "auto" | "hysteria2" | "anytls";
@@ -48,13 +48,14 @@ export type RouteCheck =
   | { status: "ok"; ms: number; at: number; protocol?: Exclude<VpbProtocol, "auto"> }
   | { status: "failed"; code: string; at: number };
 export interface View {
+  deployment?: Deployment;
   desktopAvailable?: boolean;
   vpbActive?: Exclude<VpbProtocol, "auto">;
   gatewayMs?: number;
   desktopCheck?: RouteCheck;
   config: NodeConfig;
   state: "offline" | "connecting" | "online" | "retry" | "paused";
-  info?: NodeInfoResponse;
+  info?: DesktopInfo;
   profiles?: ProfileSummary[];
   runs?: ActiveRunInfo[];
   auth: Record<string, ProfileAuthStatus>;
@@ -73,6 +74,8 @@ export interface View {
 export type VpbPhase = "checking" | "installing" | "importing" | "verifying";
 export type ComponentState = "ready" | "missing" | "blocked";
 export type Inventory = {
+  desktopPackages?: "missing" | "installed" | "unknown" | "conflict";
+  desktopFingerprint?: string;
   gateway: ComponentState;
   desktop: ComponentState;
   account: ComponentState;
@@ -85,7 +88,14 @@ export type Inventory = {
   supported: boolean;
 };
 export type DeployPlan = { gateway: boolean; desktop: boolean; account: boolean; vpb: boolean };
-export type DeployPhase = keyof DeployPlan | "inspect" | "verify";
+export type DeployPhase = keyof DeployPlan | "inspect" | "apt" | "verifyDesktop" | "verify";
+export type Deployment = {
+  plan: DeployPlan;
+  phase: DeployPhase;
+  components?: Pick<Inventory, keyof DeployPlan>;
+  apt?: boolean;
+  failure?: string;
+};
 export type DesktopUpdate = {
   type: "desktopUpdate";
   stage: "checking" | "available" | "downloading" | "verifying" | "installing" | "current" | "failed" | "cancelled";
@@ -97,7 +107,7 @@ export type DesktopUpdate = {
 };
 export type Notice =
   | DesktopUpdate
-  | { type: "deployProgress"; id: string; phase: DeployPhase }
+  | { type: "deployProgress"; id: string; phase: DeployPhase; components?: Deployment["components"] }
   | { type: "vpbProgress"; phase: VpbPhase }
   | { type: "openDesktop"; id: string }
   | { type: "nodes"; nodes: View[] }
@@ -106,12 +116,13 @@ export type Notice =
       type: "login";
       title: string;
       remote: boolean;
-      phase: "waiting" | "ready" | "code" | "checking" | "success" | "failure";
+      phase: "choose" | "waiting" | "ready" | "code" | "checking" | "success" | "failure";
+      remoteAvailable?: boolean;
       message: string;
     };
 export type ConnectionInfo = { host: string; port: number; username: string; identityFile?: string; ambiguous?: boolean; customRoute: boolean };
 export const mainOps = [
-  "connectionInfo", "copyConnection", "copyToken", "revealToken", "importCoWork",
+  "connectionInfo", "copyConnection", "copyToken", "importCoWork",
   "discoverDesktop",
   "checkDesktopUpdate",
   "downloadDesktopUpdate",
@@ -145,18 +156,19 @@ export const mainOps = [
   "copy",
   "setup",
   "diagnose",
-  "apiModels", "apiTest", "apiCreate",
+  ...apiOps,
   "create",
   "auth",
   "clear",
   "logout",
   "delete",
+  "login",
   "remote",
   "proxy",
   "cancel",
   "quit",
 ] as const;
-export const loginOps = ["init", "input", "tab", "clipboard", "code", "ack", "close"] as const;
+export const loginOps = ["init", "begin", "input", "tab", "clipboard", "code", "ack", "close"] as const;
 export type Operation = (typeof mainOps)[number] | (typeof loginOps)[number];
 export type GeneratedKey = { path: string; fingerprint: string };
 export type VpbUpdate = ComponentUpdate;
@@ -184,11 +196,11 @@ export interface Bridge {
     id?: string;
     path?: string;
     connection?: ConnectionInfo;
-    token?: string;
     agents?: AgentStatus[];
     models?: string[];
     generated?: GeneratedKey;
     inventory?: Inventory;
+    deployment?: Deployment;
     update?: ComponentUpdate;
   }>;
   listen(fn: (event: Notice) => void): () => void;

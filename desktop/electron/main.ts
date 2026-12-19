@@ -24,11 +24,14 @@ import { Embedded } from "./embedded";
 import { Desktop } from "./rdp";
 import { Login } from "./login";
 import { validate } from "./ipc";
+import { apiOps } from "../profiles";
 import { bindVpb, importVpb } from "./vpb";
 import { lookup } from "./vpb-release";
 import { setupOptions, manageVpb } from "./vpb-bootstrap";
 import { probeRoute } from "./route";
-import { inspectNode, deployNode, manageAgents, manageGateway, manageRemoteDesktop } from "./initialize";
+import { inspectDeployment, deployNode, manageAgents, manageGateway, manageRemoteDesktop } from "./initialize";
+import { componentStates, desktopIssue, failedDeployment, satisfied } from "../deployment";
+import type { Deployment } from "../shared";
 import { generateKey } from "./keypair";
 import { verifyHost } from "./host-trust";
 import { resolveConnection, sendToCoWork, timedCopy } from "./connection";
@@ -111,7 +114,9 @@ function windowFor(login: boolean) {
 function add(node: NodeConfig) {
   const monitor = new Monitor(node, notify, () => main.isVisible() && !main.isMinimized());
   const record = store.records.get(node.id);
-  monitor.view.desktopAvailable = record?.desktopInstalled ?? (record?.fingerprint ? true : undefined);
+  monitor.view.deployment = record?.deployment;
+  monitor.view.desktopAvailable = desktopIssue(record?.deployment) ? false :
+    record?.desktopInstalled ?? (record?.fingerprint ? true : undefined);
   monitor.onDesktop = (installed) => {
     if (nodes.get(node.id)?.monitor !== monitor) return;
     try {
@@ -422,13 +427,16 @@ async function command(op: string, a: Record<string, unknown>) {
       return;
     case "rdp":
     case "external":
-    case "forward":
+    case "forward": {
+      const issue = desktopIssue(m.view.deployment);
+      if (issue) throw new Fault(issue);
       await desktop.start(
         await m.connect(),
         op === "forward",
         op === "rdp" && process.platform === "win32" ? embedded.open.bind(embedded) : undefined,
       );
       break;
+    }
     case "endRdp":
       await desktop.stop();
       break;
@@ -476,16 +484,18 @@ async function command(op: string, a: Record<string, unknown>) {
     case "cancel":
       await m.cancel(String(a.runId), Number(a.startedAt));
       break;
+    case "login":
     case "remote":
     case "proxy": {
       check(m.view.state === "online", "DISCONNECTED");
+      m.account(key);
       const old = [...logins].find(([, l]) => l.monitor === m && l.key === key);
       if (old) {
         old[0].focus();
         return;
       }
       const w = windowFor(true);
-      const login = new Login(m, key, op === "remote", store.dir, (event) => send(w, event));
+      const login = new Login(m, key, op === "login" ? undefined : op === "remote", store.dir, (event) => send(w, event));
       logins.set(w, login);
       w.on("closed", () => {
         logins.delete(w);
@@ -542,7 +552,8 @@ async function boot() {
       check((login || w === main) && e.senderFrame.url === entry + (login ? "#login" : ""), "DENIED");
       const a = validate(!!login, op, raw);
       if (login) {
-        if (op === "init") void login.start();
+        if (op === "init") void login.init();
+        else if (op === "begin") void login.start(a.mode as "remote-browser" | "client-proxy");
         else if (op === "close")
           setImmediate(() => {
             if (!w.isDestroyed()) w.close();
@@ -550,7 +561,7 @@ async function boot() {
         else await login.act(op, a, (t) => clipboard.writeText(t));
         return { ok: true };
       }
-      if (["connectionInfo", "copyConnection", "copyToken", "revealToken", "importCoWork"].includes(op)) {
+      if (["connectionInfo", "copyConnection", "copyToken", "importCoWork"].includes(op)) {
         const id = String(a.id);
         const node = nodes.get(id)?.monitor.view.config;
         check(node && !initializing.has(id), "NODE_CHANGED");
@@ -571,22 +582,15 @@ async function boot() {
           const token = await remote(node, "token", job.signal);
           current();
           if (connection) await sendToCoWork(node, connection, token);
-          else if (op === "copyToken") await tokenClipboard.copy(token);
-          else return { ok: true, token };
+          else await tokenClipboard.copy(token);
           return { ok: true };
         } finally { imports.delete(job); }
       }
-      if (op === "apiModels" || op === "apiTest" || op === "apiCreate") {
+      const apiOp = apiOps.find(action => action === op);
+      if (apiOp) {
         const monitor = nodes.get(String(a.id))?.monitor;
         check(monitor && !initializing.has(String(a.id)), "DISCONNECTED");
-        check(monitor.view.info?.capabilities?.includes("codex-api"), "API_UPGRADE");
-        const gateway = monitor.gateway;
-        const action = op === "apiModels" ? "models" : op === "apiTest" ? "test" : "create";
-        const { models } = await gateway.request((client, signal) => client.codexApi(action, {
-          baseUrl: String(a.baseUrl), apiKey: String(a.apiKey), model: String(a.model),
-        }, signal, a.profile as string | undefined), action !== "models");
-        if (action === "create") await monitor.refresh();
-        return { ok: true, models };
+        return { ok: true, models: await monitor.api(apiOp, a) };
       }
       if (op === "generateKey") {
         const name = String(a.name);
@@ -704,15 +708,18 @@ async function boot() {
             );
             return { ok: true, update };
           }
-          const updateDesktop = (status: string) => {
-            if (status === "blocked") return;
-            entry.monitor.setDesktop(status === "ready");
+          const saveProgress = (d?: Deployment) => {
+            entry.monitor.view.deployment = store.rememberDeployment(id, d);
             notify();
           };
           if (op === "inspectNode") {
-            const inventory = await inspectNode(node, job.signal);
-            updateDesktop(inventory.desktop);
-            return { ok: true, inventory };
+            const inventory = await inspectDeployment(node, job.signal);
+            const pending = entry.monitor.view.deployment;
+            entry.monitor.setDesktop(inventory.desktop === "ready");
+            if (pending) saveProgress(satisfied(inventory, pending.plan) ? undefined :
+              { ...pending, components: componentStates(inventory) });
+            notify();
+            return { ok: true, inventory, deployment: entry.monitor.view.deployment };
           }
           const plan = {
             gateway: a.gateway === true,
@@ -739,12 +746,25 @@ async function boot() {
             cancelId: 0,
           });
           check(decision.response === 1 && !exiting, "DECLINED");
-          const inventory = await deployNode(node, job.signal, plan, (phase) =>
-            send(main, { type: "deployProgress", id, phase }),
-          );
-          updateDesktop(inventory.desktop);
-          if (entry.monitor.view.state === "online") await entry.monitor.refresh().catch(() => {});
-          return { ok: true, inventory };
+          let pending: Deployment = { phase: "inspect", plan };
+          try {
+            const inventory = await deployNode(node, job.signal, plan, (phase, state) => {
+              pending = { ...pending, phase, components: state && componentStates(state),
+                apt: pending.apt || phase === "apt" };
+              saveProgress(pending);
+              send(main, { type: "deployProgress", id, phase, components: pending.components });
+            });
+            entry.monitor.setDesktop(inventory.desktop === "ready");
+            saveProgress();
+            if (entry.monitor.view.state === "online") await entry.monitor.refresh().catch(() => {});
+            return { ok: true, inventory };
+          } catch (err) {
+            const failed = failedDeployment(pending, errorCode(err));
+            if (desktopIssue(failed)) entry.monitor.setDesktop(false);
+            else if (failed.components?.desktop === "ready") entry.monitor.setDesktop(true);
+            saveProgress(failed);
+            throw err;
+          }
         } finally {
           jobs.delete(job);
           if (!reading) initializing.delete(id);
@@ -769,8 +789,10 @@ async function boot() {
   });
   await main.loadFile(ui);
 }
-// Redirected Windows AppData can return EXDEV even for same-directory renames.
-if (process.platform === "win32" && dirname(app.getPath("userData")) === app.getPath("appData")) {
+// An explicit Chromium data directory is already isolated. Resolving redirected Windows
+// AppData can fail in that environment, even before the first window is created.
+if (process.platform === "win32" && !app.commandLine.hasSwitch("user-data-dir") &&
+    dirname(app.getPath("userData")) === app.getPath("appData")) {
   const root = join(homedir(), ".vag-desktop");
   mkdirSync(root, { recursive: true, mode: 0o700 });
   app.setPath("userData", root);

@@ -2,6 +2,8 @@ import { clientCommand } from "../security/control.js";
 import { isolatedCodexHost, probeCodexRuntime } from "../runners/isolated-codex.js";
 import { isolatedAccounts } from "../runners/isolated-account.js";
 import { isolatedNativeCodex } from "../runners/isolated-native.js";
+import { claudeRunner } from "../runners/claude-code.js";
+import type { ApiHosts } from "../server/api-roles.js";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,9 +12,11 @@ import { doctor } from "./doctor.js";
 import { probeDesktopStatus } from "../desktop/probe.js";
 import { setupDesktop } from "../desktop/setup.js";
 import type { DesktopStatus } from "../sdk/protocol.js";
-import { assertLoopbackHost, BEARER_TOKEN, DEFAULT_GUARD, GatewayError, redactSecrets } from "../security/guard.js";
+import { assertLoopbackHost, BEARER_TOKEN, DEFAULT_GUARD, GatewayError, hostCliDirs, redactSecrets } from "../security/guard.js";
 import { DEFAULT_PORT, startGateway } from "../server/server.js";
 import { rotateToken } from "./token.js";
+import { claudeApiBase } from "../security/claude-api.js";
+import { apiBase } from "../security/codex-api.js";
 
 const HELP = [
   "Usage",
@@ -124,6 +128,7 @@ async function main(args: string[]): Promise<void> {
   if (process.platform !== "win32") process.umask(0o077);
   const names = (value?: string) => value?.split(",").map(s => s.trim()).filter(Boolean);
   const targets = names(process.env.VAG_CLIENT_CODEX_API_URLS);
+  const claudeTargets = names(process.env.VAG_CLIENT_CLAUDE_API_URLS);
   const workspaces = names(process.env.VAG_CLIENT_WORKSPACES);
   const profiles = names(process.env.VAG_CLIENT_PROFILES);
   const binary = process.env.VAG_CLIENT_CODEX_BIN;
@@ -142,6 +147,14 @@ async function main(args: string[]): Promise<void> {
       process.stderr.write("Paired API roles disabled. Check the Codex binary, isolation and allowed resources.\n");
     }
   }
+  const apiHosts: ApiHosts = { ...(apiHost ? { codex: apiHost } : {}) };
+  if (pairing && claudeTargets?.length) {
+    const opts = { ...hostCliDirs(), probeHome: resolve(values.home ?? process.env.VAG_HOME ?? join(homedir(), ".vag")) };
+    const runner = claudeRunner(opts);
+    const info = await runner.detect();
+    if (info.available) apiHosts["claude-code"] = { cli: "claude-code", bases: new Set(claudeTargets.map(claudeApiBase)), info, run: runner.run };
+    else process.stderr.write("Paired Claude API roles disabled. Check the Claude Code binary.\n");
+  }
   const nativeHost = native && runtime ? await isolatedNativeCodex(runtime, accountRoles || !!apiHost,
     !!workspaces?.length).catch(() => undefined) : undefined;
   if (native && !nativeHost) process.stderr.write("Native channels disabled. Check Codex, isolation and handshake.\n");
@@ -150,7 +163,12 @@ async function main(args: string[]): Promise<void> {
   if (accountHost && !accountHost.canLogin)
     process.stderr.write("Paired browser login disabled. Check the isolated login PTY and network mounts.\n");
   const gateway = await startGateway({
-    nativeHost, apiHost: workspaces?.length || nativeHost ? apiHost : undefined,
+    nativeHost, apiHost: workspaces?.length || nativeHost ? apiHost : undefined, apiHosts,
+    // Desktop uses the service connection. Configured targets apply even without a paired runner.
+    apiBases: {
+      codex: targets && new Set(targets.map(apiBase)),
+      "claude-code": claudeTargets && new Set(claudeTargets.map(claudeApiBase)),
+    },
     pairing,
     visibleProfiles: profiles,
     visibleWorkspaces: workspaces,

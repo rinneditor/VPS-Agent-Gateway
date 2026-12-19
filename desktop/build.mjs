@@ -24,8 +24,9 @@ const bundle = {
   external: ["electron"],
 };
 if (mode === "test") {
-  await build({ ...bundle, entryPoints: ["tests/desktop.test.ts"], outfile: "dist/test.cjs" });
-  execFileSync(process.execPath, ["--test", "dist/test.cjs"], { stdio: "inherit" });
+  const outfile = join(process.env.VAG_TEST_TMP ?? "dist", "desktop.test.cjs");
+  await build({ ...bundle, entryPoints: ["tests/desktop.test.ts"], outfile });
+  execFileSync(process.execPath, ["--test", outfile], { stdio: "inherit" });
 } else {
   await build({
     ...bundle,

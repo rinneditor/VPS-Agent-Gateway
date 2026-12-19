@@ -1,6 +1,6 @@
 # VAG 服务端与插件接入
 
-VAG 为 CoWork 等桌面 Agent 插件提供回环 HTTP/SSE 接口。服务管理配对、凭据隔离、远端进程和转发，文件与命令由官方 CLI 执行。服务使用 TypeScript 和 Node.js 22，生产 JavaScript 依赖为零。桌面插件可直接接入 Linux 服务，无需 VAG Desktop。配对后的 Codex 账号、API Key 角色和双向执行见[客户端配对](#ssh-客户端配对)与[原生通道](#原生-cli-通道的启用条件)。
+VAG 为 CoWork 等桌面 Agent 插件提供回环 HTTP/SSE 接口。服务管理配对、凭据隔离、远端进程和转发，文件与命令由官方 CLI 执行。服务使用 TypeScript 和 Node.js 22，生产 JavaScript 依赖为零。桌面插件可直接接入 Linux 服务，无需 VAG Desktop。配对后的 Codex、Claude Code 账号与 API 角色见[客户端配对](#ssh-客户端配对)。
 
 ```text
 桌面插件 ── SSH -L ──► VAG API :8000 ──► 每个 profile 的原生 CLI
@@ -11,6 +11,8 @@ VAG 为 CoWork 等桌面 Agent 插件提供回环 HTTP/SSE 接口。服务管理
 每个槽位有独立的凭据 HOME、Chrome 数据目录、临时目录和默认工作目录。远端授权盒登录成功后默认清除 Chrome 缓存，CLI 登录凭据继续保存在槽位 HOME 中。临时配置和附件随操作清理，服务重启时回收残留的运行目录。旧服务令牌路径以运行 VAG 的系统账户权限执行，选择 `vps-workspace` 时使用 `~/.vag/workspaces/` 下的目录。标准配对的 Codex 运行另有隔离与工程限制。
 
 ## 本地构建与验证
+
+多 CLI API 角色中，Codex 继续使用 `/v1/codex-api/*`，Claude Code 使用 `/v1/api-roles/claude-code/*`。两类角色分别使用 `VAG_CLIENT_CODEX_API_URLS` 和 `VAG_CLIENT_CLAUDE_API_URLS`，API Key 只保存在对应槽位 HOME。
 
 ```sh
 npm ci

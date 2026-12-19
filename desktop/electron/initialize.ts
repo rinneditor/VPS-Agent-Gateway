@@ -1,6 +1,9 @@
 import { execFile } from "node:child_process";
 import type { NodeConfig, Inventory, DeployPlan, DeployPhase } from "../shared";
 import { proxyMode } from "../shared";
+import { satisfied } from "../deployment";
+import { ready } from "./rdp";
+import type { DesktopStatus } from "vps-agent-gateway/protocol";
 import { check, Fault } from "./store";
 import { ssh, options, sshError, forward, Gateway } from "./tunnel";
 import { bindVpb, importVpb, poolFor } from "./vpb";
@@ -27,6 +30,7 @@ const errors = [
   "DEPLOY_SWAP",
   "DEPLOY_GATEWAY",
   "DEPLOY_DESKTOP",
+  "DEPLOY_DESKTOP_DEPS", "DEPLOY_DESKTOP_NOT_RUN",
   "RDP_ACCOUNT",
   "DEPLOY_FAILED",
 ];
@@ -52,14 +56,20 @@ export function setupScript(step: Step, expected = "") {
 }
 export function inventory(raw: string): Inventory {
   try {
-    const { gateway, desktop, account, vpb, ubuntu, memory, disk, sudo, swap, supported } = JSON.parse(raw);
+    const { gateway, desktop, desktopPackages, desktopFingerprint, account, vpb, ubuntu, memory, disk, sudo, swap, supported } = JSON.parse(raw);
+    check(desktopPackages === undefined || ["installed", "missing", "unknown", "conflict"].includes(desktopPackages));
+    check(desktop !== "ready" || desktopPackages === undefined || desktopPackages === "installed");
+    check(desktopFingerprint === undefined || (desktop === "ready" && typeof desktopFingerprint === "string" &&
+      /^[0-9a-f]{64}$/.test(desktopFingerprint)));
+    check(desktop !== "ready" || desktopPackages === undefined || !!desktopFingerprint);
     check([gateway, desktop, account, vpb].every((x) => ["missing", "ready", "blocked"].includes(x)));
     check([memory, disk].every((x) => Number.isSafeInteger(x) && x >= 0));
     check(
       [sudo, swap, supported].every((x) => typeof x === "boolean") &&
         ["", "22.04", "24.04", "26.04"].includes(ubuntu),
     );
-    return { gateway, desktop, account, vpb, ubuntu, memory, disk, sudo, swap, supported };
+    return { gateway, desktop, ...(desktopPackages ? { desktopPackages } : {}), ...(desktopFingerprint ? { desktopFingerprint } : {}),
+      account, vpb, ubuntu, memory, disk, sudo, swap, supported };
   } catch {
     throw new Fault("DEPLOY_CHECK");
   }
@@ -105,6 +115,8 @@ export async function inspectNode(node: NodeConfig, signal: AbortSignal) {
 }
 export function validatePlan(node: NodeConfig, state: Inventory, plan: DeployPlan) {
   check(state.supported && state.sudo, "DEPLOY_PLATFORM");
+  if ((plan.desktop || plan.account) && state.desktop === "blocked" && state.desktopPackages === "installed")
+    throw new Fault("DEPLOY_DESKTOP");
   check(!plan.gateway || state.desktop !== "blocked", "DEPLOY_CONFLICT");
   for (const k of ["gateway", "desktop", "account", "vpb"] as const)
     if (plan[k]) check(state[k] === "missing", "DEPLOY_CONFLICT");
@@ -114,16 +126,39 @@ export function validatePlan(node: NodeConfig, state: Inventory, plan: DeployPla
   const need = (plan.gateway ? (state.swap ? 1024 : 3074) : 0) + (plan.desktop ? 1024 : 0);
   check(state.disk >= need, "DEPLOY_DISK");
 }
-async function verify(node: NodeConfig, signal: AbortSignal, desktop: boolean) {
+export function verifyDesktop(status?: DesktopStatus, expectedFingerprint?: string) {
+  try {
+    const fingerprint = ready(status);
+    check(!expectedFingerprint || fingerprint === expectedFingerprint);
+  } catch {
+    throw new Fault("DEPLOY_DESKTOP");
+  }
+}
+
+async function verify(node: NodeConfig, signal: AbortSignal, desktop: boolean, fingerprint?: string) {
   const g = new Gateway(node, await forward(node, 8000, signal));
   try {
     await g.refresh();
     const info = await g.request((c, s) => c.info(s));
-    check(!desktop || info.desktop?.ready, "DEPLOY_DESKTOP");
+    if (desktop) verifyDesktop(info.desktop, fingerprint);
   } finally {
     await g.close();
   }
 }
+// On reconnection, use fresh evidence from both SSH inspection and the running gateway.
+export async function inspectDeployment(node: NodeConfig, signal: AbortSignal, api = { inspectNode, verify }) {
+  const state = await api.inspectNode(node, signal);
+  if (state.desktop === "ready") {
+    try { await api.verify(node, signal, true, state.desktopFingerprint); }
+    catch (error) {
+      if (!(error instanceof Fault && error.message === "DEPLOY_DESKTOP")) throw error;
+      state.desktop = "blocked";
+      delete state.desktopFingerprint;
+    }
+  }
+  return state;
+}
+
 async function accelerate(node: NodeConfig, signal: AbortSignal) {
   const temp: NodeConfig = { ...node, proxyMode: "vpb", vpbProtocol: "auto" };
   const profile = await importVpb(temp, signal, { port: 443 });
@@ -138,7 +173,7 @@ export async function deployNode(
   node: NodeConfig,
   signal: AbortSignal,
   plan: DeployPlan,
-  progress: (phase: DeployPhase) => void,
+  progress: (phase: DeployPhase, state?: Inventory) => void,
   api = {
     inspectNode, verify, accelerate,
     remote: (node: NodeConfig, signal: AbortSignal, step: "gateway" | "desktop" | "account") =>
@@ -146,26 +181,52 @@ export async function deployNode(
   },
 ) {
   progress("inspect");
-  const state = await api.inspectNode(node, signal);
+  let state = await api.inspectNode(node, signal);
   validatePlan(node, state, plan);
-  for (const step of ["gateway", "desktop", "account"] as const) {
-    if (!plan[step]) continue;
+  const step = async (phase: "gateway" | "desktop" | "account") => {
     signal.throwIfAborted();
-    progress(step);
-    check((await api.remote(node, signal, step)) === "OK", "DEPLOY_FAILED");
+    progress(phase, state);
+    signal.throwIfAborted();
+    const result = await api.remote(node, signal, phase);
+    if (phase === "desktop") {
+      check(result === "APT_OK" || result === "APT_LEGACY_OK", "DEPLOY_DESKTOP_NOT_RUN");
+      progress("apt", state);
+    } else check(result === "OK", "DEPLOY_FAILED");
+    signal.throwIfAborted();
+    state = await api.inspectNode(node, signal);
+    if (phase === "desktop" && state.desktop === "missing") throw new Fault("DEPLOY_DESKTOP_DEPS");
+    check(state[phase] === "ready", phase === "desktop" ? "DEPLOY_DESKTOP" : "DEPLOY_FAILED");
+  };
+  if (plan.gateway) await step("gateway");
+  if (plan.desktop) {
+    check(state.gateway === "ready" && state.desktop === "missing", "DEPLOY_CONFLICT");
+    await step("desktop");
   }
+  if (plan.desktop || plan.account) {
+    check(state.gateway === "ready", "DEPLOY_GATEWAY");
+    check(state.desktop === "ready", state.desktop === "missing" ? "DEPLOY_DESKTOP_DEPS" : "DEPLOY_DESKTOP");
+    // A provisional CLI status must never unlock RDP if the HTTP check is interrupted.
+    progress("verifyDesktop", { ...state, desktop: "blocked" });
+    await api.verify(node, signal, true, state.desktopFingerprint);
+  }
+  if (plan.account) await step("account");
   if (plan.vpb) {
     signal.throwIfAborted();
-    progress("vpb");
+    progress("vpb", state);
     await api.accelerate(node, signal);
   }
   signal.throwIfAborted();
-  progress("verify");
-  if (plan.gateway || plan.desktop || plan.account)
-    await api.verify(node, signal, plan.desktop || plan.account);
+  progress("verify", state);
   const final = await api.inspectNode(node, signal);
-  for (const k of ["gateway", "desktop", "account", "vpb"] as const)
-    if (plan[k]) check(final[k] === "ready", "DEPLOY_FAILED");
+  signal.throwIfAborted();
+  if (plan.desktop || plan.account) {
+    check(final.desktop === "ready", final.desktop === "missing" ? "DEPLOY_DESKTOP_DEPS" : "DEPLOY_DESKTOP");
+    if (plan.account || plan.vpb || final.desktopFingerprint !== state.desktopFingerprint)
+      await api.verify(node, signal, true, final.desktopFingerprint);
+  } else if (plan.gateway || final.desktop === "ready") {
+    await api.verify(node, signal, final.desktop === "ready", final.desktopFingerprint);
+  }
+  check(satisfied(final, plan), "DEPLOY_FAILED");
   return final;
 }
 

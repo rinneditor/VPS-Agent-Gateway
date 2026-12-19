@@ -14,7 +14,8 @@ import {
 } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { validateLocalProxyUrl } from "vps-agent-gateway/client";
-import { sshBinding, isVpb, viaProxy, type NodeConfig } from "../shared";
+import { sshBinding, isVpb, viaProxy, type Deployment, type NodeConfig } from "../shared";
+import { readDeployment } from "../deployment";
 import { validateProxyTarget } from "./ssh-proxy";
 
 export function check(value: unknown, reason = "INVALID_INPUT"): asserts value {
@@ -104,7 +105,7 @@ export function config(raw: Record<string, unknown>): NodeConfig {
   }
   return out;
 }
-type NodeRecord = { desktopInstalled?: boolean; config: NodeConfig; fingerprint?: string; sealedVpb?: string };
+type NodeRecord = { desktopInstalled?: boolean; config: NodeConfig; fingerprint?: string; sealedVpb?: string; deployment?: Deployment };
 export function privateRoot(dir: string) {
   mkdirSync(dir, { mode: 0o700, recursive: true });
   check(
@@ -185,6 +186,7 @@ export class Store {
         );
         this.records.set(clean.id, {
           config: clean, fingerprint: entry.fingerprint || undefined, sealedVpb,
+          deployment: readDeployment(entry.deployment),
           desktopInstalled: typeof entry.desktopInstalled === "boolean" ? entry.desktopInstalled : undefined,
         });
       }
@@ -209,7 +211,17 @@ export class Store {
     check(!pin || /^[a-f0-9]{64}$/.test(pin));
     const desktopInstalled = fingerprint ? true : previous && sshBinding(previous.config) === sshBinding(clean)
       ? previous.desktopInstalled : undefined;
-    this.commit(new Map(this.records).set(clean.id, { config: clean, fingerprint: pin, sealedVpb, desktopInstalled }));
+    const deployment = previous && sshBinding(previous.config) === sshBinding(clean) &&
+      previous.config.sshProxyTarget === clean.sshProxyTarget ? previous.deployment : undefined;
+    this.commit(new Map(this.records).set(clean.id, { config: clean, fingerprint: pin, sealedVpb, desktopInstalled, deployment }));
+  }
+  rememberDeployment(id: string, progress?: Deployment) {
+    const record = this.records.get(id);
+    check(record, "NODE_CHANGED");
+    const deployment = readDeployment(progress);
+    check(!progress || deployment, "DEPLOY_CHECK");
+    this.commit(new Map(this.records).set(id, { ...record, deployment }));
+    return deployment;
   }
   rememberDesktop(id: string, installed: boolean) {
     const record = this.records.get(id);

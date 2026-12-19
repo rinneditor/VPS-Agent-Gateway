@@ -3,8 +3,8 @@ import { NATIVE_CHANNEL, supportedNativeVersion } from "./protocol.js";
 import type {
   BrowserClipboardResponse, BrowserInputRequest, BrowserStartRequest, BrowserStartResponse, BrowserStopRequest,
   BrowserStopResponse, BrowserStreamEvent,
-  BrowserTabRequest, CliId, CodexApiAction, CodexApiDraft, CodexApiResult, CreateProfileRequest,
-  DeleteProfileResponse, ListProfilesResponse, ListRunsResponse, LoginCallbackRequest, LoginCallbackResponse,
+  BrowserTabRequest, CliId, ApiCli, CodexApiAction, CodexApiDraft, CodexApiResult, CreateProfileRequest,
+  DeleteProfileResponse, ListApiRolesResponse, ListProfilesResponse, ListRunsResponse, LoginCallbackRequest, LoginCallbackResponse,
   LoginStreamEvent, NodeInfoResponse, ProfileAuthStatus, ProfileLoginRequest, ProfileLogoutRequest, ProfileLogoutResponse, ProfileRecord,
   RunCancelResponse, RunChatRequest, RunStreamEvent, WorkspacesResponse,
 } from "./protocol.js";
@@ -80,8 +80,21 @@ export class VagClient {
     return this.#json("GET", "/v1/profiles", signal);
   }
 
+  listApiRoles(signal?: AbortSignal): Promise<ListApiRolesResponse> {
+    return this.#json("GET", "/v1/api-roles", signal);
+  }
+
   codexApi(action: CodexApiAction, config: CodexApiDraft, signal?: AbortSignal, profile?: string): Promise<CodexApiResult> {
     return this.#json("POST", "/v1/codex-api/" + action, signal, { ...config, profile: profile ?? config.profile });
+  }
+
+  apiRole(cli: ApiCli, action: CodexApiAction, config: CodexApiDraft, signal?: AbortSignal, profile?: string): Promise<CodexApiResult> {
+    return this.#json("POST", "/v1/api-roles/" + cli + "/" + action, signal,
+      { ...config, cli, profile: profile ?? config.profile });
+  }
+
+  claudeApi(action: CodexApiAction, config: CodexApiDraft, signal?: AbortSignal, profile?: string): Promise<CodexApiResult> {
+    return this.apiRole("claude-code", action, config, signal, profile);
   }
 
   createProfile(id: string, cli: CliId, signal?: AbortSignal): Promise<ProfileRecord> {

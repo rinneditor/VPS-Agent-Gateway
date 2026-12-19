@@ -534,7 +534,7 @@ test("the profiles API lists cache state and logs out without deleting the profi
   await writeFile(credentials, "fixture");
   await writeFile(cache, "fixture");
   await writeFile(join(profile.emptyCwd, "history"), "keep");
-  assert.deepEqual(await client.listProfiles(), { profiles: [{ ...record, busy: false, activeRunIds: [], hasBrowserCache: true }] });
+  assert.deepEqual(await client.listProfiles(), { profiles: [{ ...record, authType: "account", busy: false, activeRunIds: [], hasBrowserCache: true }] });
   assert.deepEqual((await client.info()).profiles, [id]);
   await client.startBrowser({ profileId: id });
   assert.deepEqual(await client.logout(id, { clearBrowserCache: false }),
@@ -563,7 +563,7 @@ test("the profiles API lists cache state and logs out without deleting the profi
   await writeFile(credentials, "fixture");
   await writeFile(cache, "other fixture");
   assert.deepEqual(await client.logout(id), { status: "logged_out", profileId: id, clearedBrowserCache: true });
-  assert.deepEqual(await client.listProfiles(), { profiles: [{ ...record, busy: false, activeRunIds: [], hasBrowserCache: false }] });
+  assert.deepEqual(await client.listProfiles(), { profiles: [{ ...record, authType: "account", busy: false, activeRunIds: [], hasBrowserCache: false }] });
   assert.equal(await readFile(join(profile.emptyCwd, "history"), "utf8"), "keep");
   await assert.rejects(readFile(credentials), { code: "ENOENT" });
   await assert.rejects(client.logout("missing"), { status: 404, code: "PROFILE_NOT_FOUND" });
@@ -906,6 +906,120 @@ test("Codex API profiles use the gateway for models and Responses and isolate th
   await client.logout("api-slot");
   await assert.rejects(readFile(join(profile.home, ".codex", "vag-api.json")), { code: "ENOENT" });
   assert.equal((await client.listProfiles()).profiles[0]?.apiModel, undefined);
+});
+
+test("24 · Desktop manages both API types without starting a browser, replaying a stale edit or exposing credentials", async t => {
+  const { randomUUID } = await import("node:crypto");
+  const key = randomUUID();
+  const log: string[] = [], requests: string[] = [];
+  const provider = createServer((req, res) => {
+    requests.push(req.url!);
+    const claude = req.headers["x-api-key"] === key;
+    const codex = req.headers.authorization === "Bearer " + key;
+    if (claude === codex) return void res.writeHead(401).end();
+    if (req.url === "/v1/models") {
+      res.end(JSON.stringify({ data: [{ id: "demo" }, { id: key }, { id: "test-" + key }] }));
+    } else if (claude && req.url === "/v1/messages") res.end(JSON.stringify({ id: "m" }));
+    else if (codex && req.url === "/v1/responses") res.end('data: {"type":"response.completed"}\n\n');
+    else res.writeHead(400).end();
+  });
+  await new Promise<void>(resolve => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+  const root = "http://127.0.0.1:" + (provider.address() as AddressInfo).port;
+  const { client, browser, url } = await gatewayFixture(t, {
+    apiBases: { codex: new Set([root + "/v1"]), "claude-code": new Set([root]) }, log: line => log.push(line),
+  });
+  for (const cli of ["codex", "claude-code"] as const) {
+    const profile = "interface-" + cli;
+    const baseUrl = cli === "codex" ? root + "/v1" : root;
+    const draft = { profile, baseUrl, model: "demo", apiKey: key };
+    await assert.rejects(client.apiRole(cli, "create", { ...draft, baseUrl: "https://unlisted.example.test" }),
+      { code: "API_TARGET" });
+    const create = cli === "codex" ? client.codexApi("create", draft) : client.claudeApi("create", draft);
+    const slot = (await create).slot!;
+    const row = (await client.listProfiles()).profiles.find(p => p.id === profile)!;
+    assert.equal(row.authType, "api");
+    assert.equal(row.apiModel, "demo");
+    assert.equal(row.accountBinding, undefined);
+    assert.equal(row.hasBrowserCache, false);
+    assert.ok(!JSON.stringify(row).includes(key));
+    assert.deepEqual(row.api, slot);
+    await assert.rejects(client.createProfile(profile, cli), { code: "API_CONFIGURED" });
+    await assert.rejects(client.startBrowser({ profileId: profile }), { code: "API_CONFIGURED" });
+    await assert.rejects(client.stopBrowser(undefined, { profileId: profile, clearCache: true }), { code: "API_CONFIGURED" });
+    for (const mode of ["remote-browser", "client-proxy"] as const)
+      await assert.rejects(collect(client.login(profile, { mode })), { code: "API_CONFIGURED" });
+    assert.equal(browser.state.starts, 0);
+    const models = await client.apiRole(cli, "models", slot);
+    assert.ok(!JSON.stringify(models).includes(key));
+    assert.deepEqual(models.models, ["demo"]);
+    if (cli === "claude-code") {
+      await assert.rejects(client.claudeApi("models", { ...slot, apiKey: randomUUID() }), { status: 502, code: "API_DENIED" });
+      const alias = await fetch(url + "/v1/claude-api/models", { method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" }, body: JSON.stringify(slot) });
+      assert.equal(alias.status, 200);
+      assert.deepEqual(await alias.json(), models);
+    }
+    await client.apiRole(cli, "test", slot);
+    await assert.rejects(client.apiRole(cli, "test", { ...slot, instanceId: randomUUID() }), { code: "API_CHANGED" });
+    const next = (await client.apiRole(cli, "update", { ...slot, model: "new-model" })).slot!;
+    assert.notEqual(next.revision, slot.revision);
+    for (const action of ["test", "models", "update"] as const)
+      await assert.rejects(client.apiRole(cli, action, slot), { code: "API_CHANGED" });
+    await assert.rejects(client.deleteIdleProfile(profile, slot.instanceId), { code: "API_CHANGED" });
+    await assert.rejects(client.deleteIdleProfile(profile, slot.instanceId, undefined, slot.revision), { code: "API_CHANGED" });
+    await assert.rejects(client.deleteIdleProfile(profile, randomUUID(), undefined, next.revision), { code: "PROFILE_CHANGED" });
+    await client.deleteIdleProfile(profile, next.instanceId, undefined, next.revision);
+  }
+  assert.deepEqual(requests, ["/v1/models", "/v1/responses", "/v1/models", "/v1/models", "/v1/models", "/v1/messages"]);
+  assert.ok(!JSON.stringify(log).includes(key));
+  assert.deepEqual((await client.listProfiles()).profiles, []);
+});
+
+test("24 · service access keeps Agent target policies separate, including after a policy change", async t => {
+  const { randomUUID } = await import("node:crypto");
+  const baseUrl = "https://provider.example.test";
+  const draft = { baseUrl, apiKey: randomUUID(), model: "demo" };
+  const legacy = await gatewayFixture(t);
+  await assert.rejects(legacy.client.claudeApi("create", { ...draft, profile: "unlisted" }), { code: "API_TARGET" });
+  for (const cli of ["codex", "claude-code"] as const) {
+    const other = cli === "codex" ? "claude-code" : "codex";
+    const targets = new Set([baseUrl]);
+    const { client, browser } = await gatewayFixture(t, { apiBases: { [cli]: targets } });
+    await assert.rejects(client.apiRole(other, "create", { ...draft, profile: "other" }), { code: "API_TARGET" });
+    const official = (await client.apiRole(other, "create", { ...draft, profile: "default", baseUrl: "" })).slot!;
+    assert.equal(official.baseUrl, other === "codex" ? "https://api.openai.com/v1" : "https://api.anthropic.com");
+    const slot = (await client.apiRole(cli, "create", { ...draft, profile: "custom" })).slot!;
+    targets.clear();
+    await assert.rejects(client.apiRole(cli, "test", slot), { code: "API_TARGET" });
+    await assert.rejects(client.authStatus(slot.profile), { code: "API_TARGET" });
+    await assert.rejects(collect(client.run({ profileId: slot.profile, message: "offline" })), { code: "API_TARGET" });
+    await client.deleteIdleProfile(slot.profile, slot.instanceId, undefined, slot.revision);
+    assert.equal(browser.state.starts, 0);
+  }
+});
+
+test("24 · legacy metadata and Codex API files are read without rewriting credentials or logging in", async t => {
+  const { client, gateway, browser } = await gatewayFixture(t);
+  const { randomUUID } = await import("node:crypto");
+  for (const id of ["old-account", "old-api"]) {
+    await client.createProfile(id, "codex");
+    const profile = await gateway.profiles.get(id);
+    await writeFile(join(profile.root, "meta.json"), JSON.stringify({ id, cli: "codex", createdAt: 42 }));
+  }
+  const api = await gateway.profiles.get("old-api");
+  const path = join(api.home, ".codex", "vag-api.json");
+  const raw = JSON.stringify({ apiKey: randomUUID(), baseUrl: "https://api.openai.com/v1", model: "legacy" });
+  await writeFile(path, raw);
+  const { profiles } = await client.listProfiles();
+  assert.deepEqual(profiles.map(({ id, cli, apiModel }) => [id, cli, apiModel]),
+    [["old-account", "codex", undefined], ["old-api", "codex", "legacy"]]);
+  assert.deepEqual(profiles.map(p => p.authType), ["account", "api"]);
+  assert.equal(profiles[1]!.api?.revision, "legacy-api-config");
+  assert.equal(profiles[1]!.instanceId, "legacy-42");
+  assert.deepEqual((await client.info()).profiles, ["old-account", "old-api"]);
+  assert.ok((await readFile(path, "utf8")) === raw);
+  assert.equal(browser.state.starts, 0);
 });
 
 test("B4 a v1 workspace writer blocks native ancestors and descendants until v1 completion", async t => {

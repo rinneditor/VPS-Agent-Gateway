@@ -16,9 +16,10 @@ import { assertLoopbackHost, AuthGuard, bodyTooLarge, DEFAULT_GUARD, GatewayErro
 import { loginNotActive } from "../security/oauth.js";
 import type { LoginCallbackHandler } from "../security/oauth.js";
 import { probeApi } from "../security/codex-api.js";
-import { apiPermitted, apiRequest, checkApiBinding, checkApiTarget, ownedApi, type ApiHost } from "./api-roles.js";
-import { readCodexApi, ProfileStore, profileKey, validateProfileId } from "../security/profiles.js";
-import { CLI_IDS, PROTOCOL_VERSION } from "../sdk/protocol.js";
+import { probeClaudeApi } from "../security/claude-api.js";
+import { apiPermitted, apiRequest, checkApiBinding, checkApiTarget, checkServiceApiTarget, ownedApi, type ApiHost, type ApiHosts } from "./api-roles.js";
+import { readCliApi, ProfileStore, profileKey, validateProfileId } from "../security/profiles.js";
+import { API_CLI_IDS, CLI_IDS, PROTOCOL_VERSION, type ApiCli } from "../sdk/protocol.js";
 import type { ActiveRunInfo, BrowserClipboardResponse, BrowserStopResponse, BrowserStreamEvent, DeleteProfileResponse, DesktopStatus,
   ErrorResponse, GuardPolicySummary, ListProfilesResponse, ListRunsResponse, LoginCallbackResponse, LoginStreamEvent,
   NodeInfoResponse, ProfileLoginRequest, ProfileLogoutResponse, RunCancelResponse, RunChatRequest, RunnerInfo,
@@ -41,6 +42,8 @@ export interface GatewayOptions {
   token: string;
   pairing?: boolean;
   apiHost?: ApiHost;
+  apiHosts?: ApiHosts;
+  apiBases?: Partial<Record<ApiCli, ReadonlySet<string>>>;
   nativeHost?: NativeHost;
   nativeClock?: () => number;
   visibleProfiles?: readonly string[];
@@ -160,8 +163,15 @@ export async function startGateway(options: GatewayOptions) {
   const auth = new AuthGuard(options.token, policy.maxAuthFailures, policy.authWindowSec * 1000);
   const concurrency = new ProfileConcurrencyGuard(policy);
   const profiles = await ProfileStore.open(options.home);
-  const apiHost = options.apiHost;
-  const accountHost = options.accountHost;
+  const remoteRoles = process.env.VAG_REMOTE_ROLES !== "off";
+  const apiHosts: ApiHosts = { ...options.apiHosts, ...(options.apiHost ? { codex: options.apiHost } : {}) };
+  const hostForApi = (cli: ApiCli) => remoteRoles ? apiHosts[cli] : undefined;
+  const hasTargetPolicy = API_CLI_IDS.some(cli => !!(options.apiBases?.[cli] ?? apiHosts[cli]?.bases));
+  const noCustomTargets = new Set<string>();
+  const serviceBases = (cli: ApiCli) => options.apiBases?.[cli] ?? apiHosts[cli]?.bases ??
+    (hasTargetPolicy ? noCustomTargets : undefined);
+  const apiHost = hostForApi("codex");
+  const accountHost = remoteRoles ? options.accountHost : undefined;
   const env = { timezone, user: hostUser(), cliDirs: hostCliDirs() };
   const browser = new BrowserManager(options.browserDriver ?? nativeBrowserDriver(env));
   const probeDesktop = options.probeDesktop ?? probeDesktopStatus;
@@ -224,12 +234,17 @@ export async function startGateway(options: GatewayOptions) {
     if (jobs.get(key)?.size) throw new GatewayError(409, "PROFILE_BUSY", "The profile is in use.");
   }
 
+  async function browserProfile(id: string) {
+    const profile = await profiles.get(id);
+    if ((profile.cli === "codex" || profile.cli === "claude-code") && await readCliApi(profile, profile.cli))
+      throw new GatewayError(409, "API_CONFIGURED", "API profiles do not use browser login.");
+    return profile;
+  }
+
   async function login(id: string, input: ProfileLoginRequest, res: ServerResponse,
                        disconnect: AbortController, session?: string): Promise<void> {
     await withProfile(id, disconnect.signal, async (jobSignal) => {
-      const profile = await profiles.get(id);
-      if (profile.cli === "codex" && await readCodexApi(profile))
-        throw new GatewayError(409, "API_CONFIGURED", "Log out of the API profile first.");
+      const profile = await browserProfile(id);
       const mode = input.mode ?? "remote-browser";
       const direct = mode === "client-browser";
       const proxy = mode !== "remote-browser";
@@ -311,16 +326,23 @@ export async function startGateway(options: GatewayOptions) {
     const runId = req.runId ?? randomUUID();
     await withProfile(req.profileId, disconnect.signal, async (jobSignal) => {
       const profile = await profiles.get(req.profileId);
-      const pairedApi = grant && profile.cli === "codex" && !!await readCodexApi(profile);
+      const apiCandidate = profile.cli === "codex" || profile.cli === "claude-code"
+        ? await readCliApi(profile, profile.cli) : undefined;
+      const roleHost = apiCandidate ? hostForApi(profile.cli as ApiCli) : undefined;
+      if (!grant && apiCandidate) {
+        const cli = profile.cli as ApiCli;
+        checkServiceApiTarget(cli, apiCandidate.baseUrl, serviceBases(cli));
+      }
+      const pairedApi = grant && !!apiCandidate && !!roleHost && apiPermitted(roleHost, grant);
       const account = grant && !pairedApi && accountHost && accountPermitted(accountHost, grant, "runs:use");
-      const api = pairedApi || req.apiBinding ? await ownedApi(profile, grant, apiHost) : undefined;
+      const api = pairedApi || req.apiBinding ? await ownedApi(profile, grant, roleHost) : undefined;
       if (req.accountBinding && !account) fail("PAIR_FORBIDDEN");
       if (api) checkApiBinding(profile, api, req.apiBinding);
       if (pairedApi) {
-        if (!apiHost || !api || req.workspaceMode !== "vps-workspace" || !req.vpsWorkspace ||
+        if (!roleHost || !api || req.workspaceMode !== "vps-workspace" || !req.vpsWorkspace ||
             !allowedWorkspace(req.vpsWorkspace) || req.mcpBridge ||
             (req.permissionMode !== "plan" && req.permissionMode !== "auto")) fail("PAIR_FORBIDDEN");
-        checkApiTarget(api, apiHost);
+        checkApiTarget(api, roleHost);
       }
       if (grant && !pairedApi) {
         if (!allowedProfile(profile.id) || (req.vpsWorkspace && !allowedWorkspace(req.vpsWorkspace))) fail("PAIR_FORBIDDEN");
@@ -359,7 +381,7 @@ export async function startGateway(options: GatewayOptions) {
         stream.emit({ type: "started", runId, sessionId, cli: profile.cli });
       }
       try {
-        const runner = pairedApi ? apiHost! : account ? accountHost! : runners[profile.cli];
+        const runner = pairedApi ? roleHost! : account ? accountHost! : runners[profile.cli];
         await runner.run(profile, req, { cwd, signal, grantId: grant?.grantId, sink: {
           session(id) {
             if (typeof id === "string" && id.length > 0 && id.length <= 256) {
@@ -396,18 +418,19 @@ export async function startGateway(options: GatewayOptions) {
   async function listProfiles(grant?: Grant): Promise<ListProfilesResponse> {
     const records = await profiles.listWithBrowserCache();
     return { profiles: await Promise.all(records.filter(record => !grant || (record.api
-      ? apiPermitted(apiHost, grant) && record.ownerGrant === grant.grantId : allowedProfile(record.id)))
+      ? apiPermitted(hostForApi(record.api.cli), grant) && record.ownerGrant === grant.grantId : allowedProfile(record.id)))
       .map(async ({ ownerGrant, ...record }) => {
       const key = profileKey(record.id);
       const activeRunIds = [...runs.values()].filter(run => !grant || run.owner === grant.grantId).map(run => run.info)
         .filter(run => profileKey(run.profileId) === key).map(run => run.runId);
       const busy = jobs.has(key) || mutations.has(key) || !!native?.occupied(key) || browserBusy(key);
-      if (!grant) return { ...record, busy, activeRunIds };
+      const authType = record.api ? "api" as const : "account" as const;
+      if (!grant) return { ...record, authType, busy, activeRunIds };
       const account = !ownerGrant && record.cli === "codex" && (accountPermitted(accountHost, grant, "runs:use") ||
         accountPermitted(accountHost, grant, "profiles:manage")) ? await accountBinding(await profiles.get(record.id)) : undefined;
       return { id: record.id, cli: record.cli, createdAt: record.createdAt, instanceId: record.instanceId,
         ...(ownerGrant ? { api: record.api, apiModel: record.apiModel } : {}), accountBinding: account,
-        busy, hasBrowserCache: false, activeRunIds };
+        authType, busy, hasBrowserCache: false, activeRunIds };
     })) };
   }
 
@@ -461,8 +484,12 @@ export async function startGateway(options: GatewayOptions) {
       if (session !== undefined && (typeof session !== "string" || !/^[A-Za-z0-9_-]{32,64}$/.test(session))) {
         throw invalidRequest("Invalid browser session.");
       }
-      const apiRoute = route?.match(/^\/v1\/codex-api\/(models|test|create|update)$/)?.[1];
-      const pairedApi = grant && apiPermitted(apiHost, grant);
+      const apiMatch = route?.match(/^\/v1\/api-roles\/(codex|claude-code)\/(models|test|create|update)$/);
+      const namedApiMatch = route?.match(/^\/v1\/(codex|claude)-api\/(models|test|create|update)$/);
+      const apiRoute = apiMatch?.[2] ?? namedApiMatch?.[2];
+      const apiCli = (apiMatch?.[1] ?? (namedApiMatch?.[1] === "claude" ? "claude-code" : "codex")) as ApiCli;
+      const routeApiHost = hostForApi(apiCli);
+      const pairedApi = grant && API_CLI_IDS.some(cli => apiPermitted(hostForApi(cli), grant));
       const accountRun = grant && accountPermitted(accountHost, grant, "runs:use");
       const accountLogin = grant && accountPermitted(accountHost, grant, "profiles:manage");
       if (grant) {
@@ -473,7 +500,7 @@ export async function startGateway(options: GatewayOptions) {
         const manage = isolated && options.browserDriver && grant.scopes.includes("profiles:manage");
         const action = method + " " + route;
         const profileRoute = route?.match(/^\/v1\/profiles\/([^/]+)\/(auth|login|login\/callback|logout|delete-if-idle)$/);
-        if (canRead && ["GET /v1/info", "GET /v1/profiles", "GET /v1/workspaces"].includes(action)) {
+        if (canRead && ["GET /v1/info", "GET /v1/profiles", "GET /v1/api-roles", "GET /v1/workspaces"].includes(action)) {
           // Summaries are filtered below before serialization.
         } else if (canRun && (action === "GET /v1/runs" || action === "POST /v1/runs" ||
           /^POST \/v1\/runs\/[^/]+\/cancel$/.test(action))) {
@@ -487,7 +514,7 @@ export async function startGateway(options: GatewayOptions) {
             fail("PAIR_FORBIDDEN");
           if (profileRoute?.[2] === "login" && (body as ProfileLoginRequest)?.mode !== "client-browser") fail("PAIR_FORBIDDEN");
           if (profileRoute?.[2] === "login/callback" && loginOwners.get(profileKey(id)) !== grant.grantId) fail("PAIR_FORBIDDEN");
-        } else if (pairedApi && ((method === "POST" && apiRoute) ||
+        } else if (pairedApi && ((method === "POST" && apiRoute && routeApiHost) ||
             (profileRoute?.[2] === "auth" && method === "GET") ||
             (profileRoute?.[2] === "delete-if-idle" && method === "POST"))) {
           if (req.headers.origin !== undefined || req.headers["sec-fetch-site"] !== undefined) fail("PAIR_FORBIDDEN");
@@ -509,10 +536,13 @@ export async function startGateway(options: GatewayOptions) {
         if (grant) {
           const { grantId, scopes, expiresAt } = grant;
           json(res, 200, { protocolVersion: PROTOCOL_VERSION, gatewayVersion: GATEWAY_VERSION, timezone, buildId,
-            nodeId: grant.nodeId, capabilities: ["client-pairing-v1", ...(pairedApi ? ["codex-api-roles-v1"] : []),
+            nodeId: grant.nodeId, capabilities: ["client-pairing-v1",
+              ...(apiPermitted(hostForApi("codex"), grant) ? ["codex-api-roles-v1"] : []),
+              ...(apiPermitted(hostForApi("claude-code"), grant) ? ["claude-api-roles-v1"] : []),
               ...(accountRun ? ["codex-account-roles-v1"] : []), ...(accountLogin ? ["client-browser-login-v1"] : []),
               ...(native?.permitted(grant) ? ["native-channels-v1"] : [])], clientGrant: { grantId, scopes, expiresAt },
-            runners: pairedApi ? [apiHost!.info] : accountRun || accountLogin ? [accountHost!.info] : [],
+            runners: [...API_CLI_IDS.flatMap(cli => apiPermitted(hostForApi(cli), grant) ? [hostForApi(cli)!.info] : []),
+              ...(accountRun || accountLogin ? [accountHost!.info] : [])],
             profiles: (await listProfiles(grant)).profiles.map(p => p.id), browser: { status: "stopped" },
             guard: policy } satisfies NodeInfoResponse);
           return;
@@ -520,7 +550,10 @@ export async function startGateway(options: GatewayOptions) {
         const [ids, info, desktop] = await Promise.all([profiles.list(), runnerInfo(), probeDesktop(disconnect.signal)]);
         json(res, 200, { protocolVersion: PROTOCOL_VERSION, gatewayVersion: GATEWAY_VERSION, timezone, buildId,
           nodeId: grants?.nodeId,
-          capabilities: ["idle-delete", "browser-session", "strict-auth", "codex-api", "codex-api-roles-v1",
+          capabilities: ["idle-delete", "browser-session", "strict-auth", ...(remoteRoles ? ["codex-api"] : []),
+            ...(remoteRoles && apiHosts.codex ? ["codex-api-roles-v1"] : []),
+            ...(remoteRoles && (apiHosts["claude-code"] || info.some(r => r.cli === "claude-code" && r.available))
+              ? ["claude-api-roles-v1"] : []),
             ...(grants?.scopes.length ? ["client-pairing-v1"] : [])],
           runners: info, profiles: ids, browser: browser.status(), desktop, guard: policy } satisfies NodeInfoResponse);
         return;
@@ -532,7 +565,7 @@ export async function startGateway(options: GatewayOptions) {
           if (box.status !== "stopped" && profileKey(box.profileId) === key)
             throw new GatewayError(409, "PROFILE_BUSY", "The profile is in use.");
           return task();
-        }) }, apiRoute, body, disconnect.signal, grant, apiHost);
+        }) }, apiCli, apiRoute, body, disconnect.signal, grant, routeApiHost, serviceBases(apiCli));
         json(res, apiRoute === "create" ? 201 : 200, result);
         return;
       }
@@ -542,6 +575,11 @@ export async function startGateway(options: GatewayOptions) {
       }
       if (method === "GET" && route === "/v1/profiles") {
         json(res, 200, await listProfiles(grant));
+        return;
+      }
+      if (method === "GET" && route === "/v1/api-roles") {
+        const result = await listProfiles(grant);
+        json(res, 200, { slots: result.profiles.flatMap(profile => profile.api ? [profile.api] : []) });
         return;
       }
       const match = route?.match(/^\/v1\/profiles\/([^/]+)(?:\/(auth|logout|delete-if-idle|login(?:\/callback)?))?$/);
@@ -554,6 +592,7 @@ export async function startGateway(options: GatewayOptions) {
             requireIdle(key);
             const created = await profiles.create(id, cli);
             if (grant) await accountBinding(await profiles.get(id));
+            else await browserProfile(id);
             return created;
           });
           json(res, 201, profile);
@@ -562,11 +601,19 @@ export async function startGateway(options: GatewayOptions) {
         if (method === "GET" && match[2] === "auth") {
           const status = await withProfile(id, disconnect.signal, async (signal) => {
             const profile = await profiles.get(id);
-            if (grant && profile.cli === "codex" && await readCodexApi(profile)) {
-              if (!pairedApi || !apiHost) fail("PAIR_FORBIDDEN");
-              const api = await ownedApi(profile, grant, apiHost);
-              checkApiTarget(api, apiHost);
-              await probeApi(api, false, signal);
+            const profileApi = profile.cli === "codex" || profile.cli === "claude-code"
+              ? await readCliApi(profile, profile.cli) : undefined;
+            if (!grant && profileApi) {
+              const cli = profile.cli as ApiCli;
+              checkServiceApiTarget(cli, profileApi.baseUrl, serviceBases(cli));
+            }
+            if (grant && profileApi) {
+              const roleHost = hostForApi(profile.cli as ApiCli);
+              if (!roleHost || !apiPermitted(roleHost, grant)) fail("PAIR_FORBIDDEN");
+              const api = await ownedApi(profile, grant, roleHost);
+              checkApiTarget(api, roleHost);
+              if (profile.cli === "claude-code") await probeClaudeApi(api, false, signal);
+              else await probeApi(api, false, signal);
               return { status: "authenticated", updatedAt: profile.createdAt } as const;
             }
             if (grant && (accountRun || accountLogin)) {
@@ -596,7 +643,10 @@ export async function startGateway(options: GatewayOptions) {
             requireIdle(key);
             const profile = await profiles.get(id);
             const revision = (body as { revision?: unknown }).revision;
-            const api = pairedApi || revision !== undefined ? await ownedApi(profile, grant, apiHost) : undefined;
+            const profileApi = profile.cli === "codex" || profile.cli === "claude-code"
+              ? await readCliApi(profile, profile.cli) : undefined;
+            const roleHost = profileApi ? hostForApi(profile.cli as ApiCli) : undefined;
+            const api = profileApi || pairedApi || revision !== undefined ? await ownedApi(profile, grant, roleHost) : undefined;
             const box = browser.status();
             if (profile.instanceId !== expected || (box.status !== "stopped" && profileKey(box.profileId) === key)) {
               throw new GatewayError(409, "PROFILE_CHANGED", "Profile changed or its browser is in use.");
@@ -643,7 +693,7 @@ export async function startGateway(options: GatewayOptions) {
         const input = parseBrowserRequest(body);
         if (loginOwners.has(profileKey(input.profileId))) throw new GatewayError(409, "PROFILE_BUSY", "The profile is in use.");
         const result = await withProfile(input.profileId, disconnect.signal, async (signal) => {
-          const profile = await profiles.get(input.profileId);
+          const profile = await browserProfile(input.profileId);
           signal.throwIfAborted();
           if (mutations.has(profileKey(profile.id))) throw new GatewayError(409, "PROFILE_BUSY", "The profile is changing.");
           const started = await browser.start(profile, input.idleTimeoutSec, session);
@@ -669,6 +719,7 @@ export async function startGateway(options: GatewayOptions) {
         if (clearCache && profileId) {
           await mutate(profileId, async (key) => {
             requireIdle(key);
+            await browserProfile(profileId);
             browser.assertSession(session);
             await browser.stop(profileId);
             await profiles.clearBrowserCache(profileId);

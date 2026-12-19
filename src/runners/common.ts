@@ -55,6 +55,26 @@ export interface RunSink {
   fail(...details: unknown[]): void;
 }
 
+function redactValue(value: unknown, secret: string, depth = 4): unknown {
+  if (!secret || depth < 0) return value;
+  if (typeof value === "string") return value.split(secret).join("[redacted]");
+  if (Array.isArray(value)) return value.slice(0, 32).map(item => redactValue(item, secret, depth - 1));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).slice(0, 64).map(([key, item]) =>
+      [key, redactValue(item, secret, depth - 1)]));
+  }
+  return value;
+}
+
+export function redactRunSink(sink: RunSink, secret?: string): RunSink {
+  if (!secret) return sink;
+  return {
+    session: sink.session,
+    emit(event) { sink.emit(redactValue(event, secret) as RunDetail); },
+    fail(...details) { sink.fail(...details.map(value => redactValue(value, secret))); },
+  };
+}
+
 export type RunDetail = Extract<RunStreamEvent, { type: "thinking" | "text_delta" |
   "tool_call" | "tool_result" | "usage" }>;
 

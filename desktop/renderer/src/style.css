@@ -1045,15 +1045,42 @@ main.desktopPane {
 .two[hidden] {
   display: none;
 }
-.boxChoice b {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin-right: auto;
+.slotGroup h3 {
+  padding: 12px 20px 9px;
+  font-size: 13px;
+  color: #505968;
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
 }
-.boxChoice {
-  padding: 12px;
-  gap: 10px;
+.slotGroup h3 small { margin-left: 6px; font-variant-numeric: tabular-nums; }
+.slotGroup + .slotGroup { border-top: 1px solid var(--line); }
+.slotGroup > p { padding: 18px 20px; color: var(--muted); font-size: 13px; }
+.slotGroup .grow small { white-space: nowrap; }
+.slotGroup .grow select { margin-top: 6px; max-width: 100%; }
+.slotGroup .apiRow .tile { color: #227865; background: #e6f6ef; }
+.slotActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
+@media (max-width: 1010px) {
+  .slotActions { display: grid; grid-template-columns: 1fr 1fr; }
+  .slotGroup .row { gap: 8px; padding: 12px; }
 }
+.login.locationPicker { justify-content: center; }
+.locationPicker .modal { width: min(460px, 95vw); }
+.modal .loginLocation {
+  flex-direction: row;
+  gap: 12px;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 15px;
+  cursor: pointer;
+}
+.loginLocation:has(input:checked:not(:disabled)) { border-color: #5297ec; background: #eff6ff; }
+.loginLocation:has(input:disabled) { opacity: .6; }
+.loginLocation input { margin: 0; width: 16px; height: 16px; accent-color: var(--blue); }
+.loginLocation svg { width: 22px; color: #3876bd; }
+.loginLocation span { display: grid; gap: 3px; }
+.loginLocation b { font-size: 14px; }
+.loginLocation small { line-height: 1.6; }
 .desktopBar small {
   flex: none;
 }

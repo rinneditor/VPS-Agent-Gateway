@@ -110,18 +110,96 @@ class TestInitialize(unittest.TestCase):
             install.assert_not_called()
 
     def test_desktop_and_account_only_after_gateway(self):
-        with patch.object(init, "install", return_value=True) as install, \
-                patch.object(init, "desktop_state", return_value="ready"), \
+        with patch.object(init, "install_desktop", return_value="APT_OK") as install, \
                 patch.object(init, "account", return_value=True) as account:
             self.assertEqual(init.apply("desktop", BLANK), "DEPLOY_CONFLICT")
             install.assert_not_called()
             state = dict(BLANK, gateway="ready")
-            self.assertEqual(init.apply("desktop", state), "OK")
-            install.assert_called_once_with("/usr/bin/node", str(init.CLI), "desktop", "setup", "--non-interactive")
-            self.assertEqual(init.apply("account", state), "DEPLOY_CONFLICT")
+            self.assertEqual(init.apply("desktop", state), "APT_OK")
+            install.assert_called_once_with()
+            self.assertEqual(init.apply("account", state), "DEPLOY_DESKTOP_DEPS")
+            blocked = dict(state, desktop="blocked", desktopPackages="installed")
+            self.assertEqual(init.apply("desktop", blocked), "DEPLOY_DESKTOP")
+            self.assertEqual(init.apply("account", blocked), "DEPLOY_DESKTOP")
+            install.assert_called_once_with()
             account.assert_not_called()
             self.assertEqual(init.apply("account", dict(state, desktop="ready")), "OK")
             account.assert_called_once_with("ensure")
+
+    def test_missing_packages_and_running_service_are_independent(self):
+        installed = set(init.DESKTOP_PACKAGES)
+        self.assertTrue({"xrdp", "xorgxrdp", "xfce4-session", "dbus-x11", "xfwm4", "xauth"} <= installed)
+        output = "".join(name + "\tinstalled\n" for name in installed).encode()
+        with patch.object(init, "run", return_value=Mock(returncode=0, stdout=output)) as run:
+            self.assertEqual(init.desktop_packages_installed(), installed)
+            self.assertEqual(set(run.call_args.args[3:]), installed)
+            run.return_value = Mock(returncode=1, stdout=b"xrdp\tinstalled\nxorgxrdp\tconfig-files\n")
+            self.assertEqual(init.desktop_packages_installed(), {"xrdp"})
+            run.return_value = Mock(returncode=2, stdout=b"")
+            self.assertEqual(init.desktop_inspection("ready"), ("blocked", "unknown"))
+        with patch.object(init, "desktop_packages_installed") as packages, \
+                patch.object(init, "available", return_value=True) as available, \
+                patch.object(init, "unit", return_value="not-found"), \
+                patch.object(init.os.path, "lexists", return_value=False), patch.object(init, "run") as run:
+            for pkg in installed:
+                packages.return_value = installed - {pkg}
+                self.assertEqual(init.desktop_inspection("ready"), ("missing", "missing"))
+            run.assert_not_called()
+            packages.return_value = set()
+            available.return_value = False
+            self.assertEqual(init.desktop_inspection("ready"), ("blocked", "conflict"))
+            packages.return_value = installed
+            status = dict(installed=True, ready=True, status="ready", protocol="rdp",
+                          listenHost="127.0.0.1", port=3389, certificateFingerprint="ab" * 32)
+            for broken in (dict(status="stopped"), dict(ready=False), dict(installed=False),
+                           dict(listenHost="0.0.0.0"), dict(port=3390), dict(certificateFingerprint="unknown")):
+                run.return_value = Mock(returncode=0, stdout=json.dumps(dict(status, **broken)).encode())
+                self.assertEqual(init.desktop_inspection("ready"), ("blocked", "installed"))
+            run.return_value = Mock(returncode=0, stdout=json.dumps(status).encode())
+            evidence = {}
+            self.assertEqual(init.desktop_inspection("ready", evidence), ("ready", "installed"))
+            self.assertEqual(evidence, {"desktopFingerprint": status["certificateFingerprint"]})
+            run.assert_called_with("/usr/bin/node", str(init.CLI), "desktop", "status", "--json")
+
+    def test_install_requires_apt_evidence_and_fresh_status(self):
+        start = b"Installing the XFCE and xrdp packages.\n"
+        updated = start + b"VAG_DESKTOP_APT_UPDATED\n"
+        complete = updated + b"VAG_DESKTOP_APT_INSTALLED\n"
+        with patch.object(init.subprocess, "run") as run, patch.object(init, "desktop_inspection") as inspect:
+            for stdout, code, state, expected in (
+                (b"", 0, ("missing", "missing"), "DEPLOY_DESKTOP_NOT_RUN"),
+                (updated, 0, ("ready", "installed"), "DEPLOY_DESKTOP_NOT_RUN"),
+                (start, 1, ("missing", "missing"), "DESKTOP_APT"),
+                (updated, 1, ("missing", "missing"), "DESKTOP_APT"),
+                (complete, 0, ("missing", "missing"), "DEPLOY_DESKTOP_DEPS"),
+                (complete, 0, ("blocked", "installed"), "DEPLOY_DESKTOP"),
+                (complete, 0, ("blocked", "unknown"), "DEPLOY_CHECK"),
+                (start, 0, ("ready", "installed"), "APT_LEGACY_OK"),
+                (complete, 0, ("ready", "installed"), "APT_OK"),
+            ):
+                run.return_value = Mock(returncode=code, stdout=stdout)
+                inspect.return_value = state
+                self.assertEqual(init.install_desktop(), expected)
+                self.assertEqual(run.call_args.args[0],
+                                 ("/usr/bin/node", str(init.CLI), "desktop", "setup", "--non-interactive"))
+                self.assertIs(run.call_args.kwargs["stderr"], init.subprocess.DEVNULL)
+            inspect.assert_called_with("ready")
+
+    def test_initializer_does_not_take_the_desktop_setup_home_lock(self):
+        with patch.object(init.os, "open", return_value=10) as opened, patch.object(init.os, "close") as closed, \
+                patch.object(init.os, "umask"), patch.dict(init.os.environ), \
+                patch.object(init.os, "O_NOFOLLOW", 0, create=True), patch.object(init.os, "O_NONBLOCK", 0, create=True), \
+                patch.object(init.os, "geteuid", return_value=1001, create=True), \
+                patch.object(init.os, "fstat", return_value=Mock(st_mode=init.stat.S_IFREG, st_uid=1001, st_nlink=1)), \
+                patch.object(init, "fcntl", LOCK_EX=2, LOCK_NB=4) as locks, \
+                patch.object(init, "inspect", return_value=dict(BLANK, gateway="ready")), \
+                patch.object(init, "install_desktop", return_value="APT_OK") as install:
+            self.assertEqual(init.main("desktop"), "APT_OK")
+            self.assertEqual(opened.call_args.args[0], init.HOME / ".vag-initialize.lock")
+            closed.assert_called_once_with(10)
+            locks.flock.side_effect = BlockingIOError()
+            self.assertEqual(init.main("desktop"), "DEPLOY_BUSY")
+            install.assert_called_once_with()
 
     def test_ambiguous_gateway_and_port_conflict_are_not_missing(self):
         with TemporaryDirectory() as d, patch.object(init, "HOME", Path(d)), \

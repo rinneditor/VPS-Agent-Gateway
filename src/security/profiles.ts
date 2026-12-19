@@ -3,8 +3,9 @@ import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, w
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { GatewayError } from "./guard.js";
-import { CLI_IDS, pairId, type ApiSlot } from "../sdk/protocol.js";
+import { CLI_IDS, pairId, type ApiCli, type ApiSlot } from "../sdk/protocol.js";
 import { parseApi } from "./codex-api.js";
+import { parseClaudeApi } from "./claude-api.js";
 import type { CliId, CodexApi, ProfileRecord } from "../sdk/protocol.js";
 
 const PROFILE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -74,8 +75,11 @@ function profilePaths(root: string) {
 }
 
 const homeDirs = [".config", ".local", join(".local", "share"), ".cache", ".claude", ".codex", ".gemini"];
-const apiFile = join(".codex", "vag-api.json");
-const credentialFiles = [apiFile, ".claude.json", join(".claude", ".credentials.json"), join(".claude", "settings.json"),
+const apiFiles: Record<ApiCli, string> = {
+  codex: join(".codex", "vag-api.json"),
+  "claude-code": join(".claude", "vag-api.json"),
+};
+const credentialFiles = [apiFiles.codex, apiFiles["claude-code"], ".claude.json", join(".claude", ".credentials.json"), join(".claude", "settings.json"),
   join(".codex", "auth.json"), join(".codex", "config.toml")];
 const antigravityCredential = /^(?:antigravity[-_])?oauth[-_](?:tokens?|creds|credentials)(?:\.(?:json|bak|backup|old|tmp))*$/i;
 
@@ -133,8 +137,10 @@ export class ProfileStore {
       }
       for (const dir of homeDirs) await privateDirectory(paths.home, join(paths.home, dir));
       if (api) {
-        if (cli !== "codex") throw new GatewayError(400, "API_CONFIG", "Expected Codex.");
-        await writeFile(join(paths.home, apiFile), JSON.stringify({ ...parseApi(api), revision: randomUUID(), ownerGrant }),
+        if (cli !== "codex" && cli !== "claude-code") throw new GatewayError(400, "API_CONFIG", "This CLI does not support API roles.");
+        await privateDirectory(paths.home, join(paths.home, cli === "codex" ? ".codex" : ".claude"));
+        const normalized = cli === "codex" ? parseApi(api) : parseClaudeApi(api);
+        await writeFile(join(paths.home, apiFiles[cli]), JSON.stringify({ ...normalized, revision: randomUUID(), ownerGrant }),
           { mode: 0o600, flag: "wx" });
       }
       const record = { id, cli, createdAt: Date.now(), instanceId: randomUUID() };
@@ -222,11 +228,13 @@ export class ProfileStore {
     const records = await this.#records();
     return Promise.all(records.map(async record => {
       const { root, chrome } = profilePaths(join(this.profilesRoot, record.id));
+      const api = record.cli === "codex" || record.cli === "claude-code"
+        ? await readCliApi({ home: join(root, "home") }, record.cli) : undefined;
+      if (api) return { ...record, apiModel: api.model, api: apiSummary(record, api),
+        ownerGrant: api.ownerGrant, hasBrowserCache: false };
       try {
         const path = await checkedPath(root, chrome, "dir");
-        const api = record.cli === "codex" ? await readCodexApi({ home: join(root, "home") }) : undefined;
-        return { ...record, ...(api ? { apiModel: api.model, api: apiSummary(record, api), ownerGrant: api.ownerGrant } : {}),
-          hasBrowserCache: (await readdir(path)).length > 0 };
+        return { ...record, hasBrowserCache: (await readdir(path)).length > 0 };
       } catch (error) {
         if (!missingOrUnsafe(error)) throw error;
         return { ...record, hasBrowserCache: false };
@@ -279,8 +287,8 @@ export class ProfileStore {
     const { cli } = await this.#record(id);
     const { root, home } = profilePaths(join(this.profilesRoot, id));
     await checkedPath(root, home, "dir");
-    let candidates = cli === "claude-code" ? [join(home, ".claude", ".credentials.json"), join(home, ".claude.json")]
-      : cli === "codex" ? [join(home, ".codex", "auth.json"), join(home, apiFile)] : [];
+    let candidates = cli === "claude-code" ? [join(home, ".claude", ".credentials.json"), join(home, ".claude.json"), join(home, apiFiles[cli])]
+      : cli === "codex" ? [join(home, ".codex", "auth.json"), join(home, apiFiles[cli])] : [];
     if (cli === "antigravity") {
       const dir = join(home, ".gemini", "antigravity-cli");
       try {
@@ -325,13 +333,14 @@ export class ProfileStore {
 export interface StoredApi extends CodexApi { revision: string; ownerGrant?: string }
 
 export function apiSummary(record: ProfileRecord, api: StoredApi): ApiSlot {
-  return { profile: record.id, instanceId: record.instanceId!, revision: api.revision, baseUrl: api.baseUrl, model: api.model };
+  return { cli: record.cli as ApiCli, profile: record.id, instanceId: record.instanceId!, revision: api.revision, baseUrl: api.baseUrl, model: api.model };
 }
 
-export async function replaceCodexApi(profile: Profile, previous: StoredApi, value: CodexApi, signal: AbortSignal) {
-  const path = await checkedPath(profile.home, join(profile.home, apiFile), "file");
+export async function replaceCliApi(profile: Profile, previous: StoredApi, value: CodexApi, signal: AbortSignal) {
+  const cli = profile.cli as ApiCli;
+  const path = await checkedPath(profile.home, join(profile.home, apiFiles[cli]), "file");
   const temp = path + "." + randomUUID();
-  const next = { ...parseApi(value), revision: randomUUID(), ownerGrant: previous.ownerGrant };
+  const next = { ...(cli === "codex" ? parseApi(value) : parseClaudeApi(value)), revision: randomUUID(), ownerGrant: previous.ownerGrant };
   try {
     await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: "wx", flush: true });
     signal.throwIfAborted();
@@ -342,11 +351,11 @@ export async function replaceCodexApi(profile: Profile, previous: StoredApi, val
   }
 }
 
-export async function readCodexApi(profile: Pick<Profile, "home">): Promise<StoredApi | undefined> {
+export async function readCliApi(profile: Pick<Profile, "home">, cli: ApiCli): Promise<StoredApi | undefined> {
   try {
-    const path = await checkedPath(profile.home, join(profile.home, apiFile), "file");
+    const path = await checkedPath(profile.home, join(profile.home, apiFiles[cli]), "file");
     const raw = JSON.parse(await readFile(path, "utf8"));
-    const api = parseApi(raw);
+    const api = cli === "codex" ? parseApi(raw) : parseClaudeApi({ baseUrl: raw.baseUrl, apiKey: raw.apiKey, model: raw.model });
     if ((raw.ownerGrant !== undefined && !pairId(raw.ownerGrant)) ||
         (raw.revision !== undefined && !pairId(raw.revision))) throw new Error();
     return { ...api, revision: raw.revision ?? "legacy-api-config", ownerGrant: raw.ownerGrant };
@@ -354,4 +363,12 @@ export async function readCodexApi(profile: Pick<Profile, "home">): Promise<Stor
     if (isMissing(error)) return undefined;
     throw new GatewayError(409, "API_CONFIG", "Invalid API profile.");
   }
+}
+
+export async function replaceCodexApi(profile: Profile, previous: StoredApi, value: CodexApi, signal: AbortSignal) {
+  return replaceCliApi(profile, previous, value, signal);
+}
+
+export async function readCodexApi(profile: Pick<Profile, "home">): Promise<StoredApi | undefined> {
+  return readCliApi(profile, "codex");
 }

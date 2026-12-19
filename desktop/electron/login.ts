@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { VagClient } from "vps-agent-gateway/client";
 import type { BrowserStreamEvent, BrowserInputRequest, LoginStreamEvent } from "vps-agent-gateway/protocol";
 import { lineName, type Notice } from "../shared";
+import { canUseRemote, isApiProfile } from "../profiles";
 import { errorCode, Monitor } from "./monitor";
 import { LocalLogin } from "./login-proxy";
 import { check } from "./store";
@@ -18,7 +19,10 @@ export class Frames {
     if (e.type === "tabs") {
       this.active = e.tabs.find((t) => t.active)?.id;
       if (this.pending?.tabId !== this.active) this.pending = undefined;
-      this.send(e);
+      this.send({ type: "tabs", tabs: e.tabs.map(({ id, origin, active }) => {
+        const url = URL.parse(origin);
+        return { id, active, title: "", origin: url && /^https?:$/.test(url.protocol) ? url.origin : "" };
+      }) });
     } else if (e.type === "frame" && e.tabId === this.active) {
       if (this.current !== undefined) this.pending = e;
       else {
@@ -59,7 +63,7 @@ export class Login {
   readonly cancel = new AbortController();
   readonly frames: Frames;
   private scoped?: VagClient;
-  private local?: LocalLogin;
+  private local?: Pick<LocalLogin, "start" | "navigate" | "code" | "close">;
   private profile = "";
   private title = "";
   private task?: Promise<void>;
@@ -67,14 +71,16 @@ export class Login {
   constructor(
     readonly monitor: Monitor,
     readonly key: string,
-    readonly remote: boolean,
+    private remote: boolean | undefined,
     private dir: string,
     private send: (evt: Notice) => void,
+    private makeLocal: (g: Monitor["gateway"], dir: string, cancel: AbortController) =>
+      NonNullable<Login["local"]> = (g, dir, cancel) => new LocalLogin(g, dir, cancel),
   ) {
     this.frames = new Frames(send);
   }
   private report(phase: Phase, message: string) {
-    this.send({ type: "login", title: this.title, remote: this.remote, phase, message });
+    this.send({ type: "login", title: this.title, remote: this.remote ?? true, phase, message });
   }
   private async watch(client: VagClient, signal: AbortSignal) {
     for (let i = 0; i < 4 && !signal.aborted; i++) {
@@ -99,7 +105,18 @@ export class Login {
     }
     if (!signal.aborted) this.report("waiting", "画面暂时不可用，请等待 CLI 确认或关闭后重新核验。");
   }
-  start() {
+  init() {
+    if (this.remote !== undefined) return this.start();
+    const p = this.monitor.account(this.key);
+    this.send({ type: "login", title: this.monitor.view.config.name + " / " + p.id,
+      phase: "choose", remote: true, remoteAvailable: canUseRemote(this.monitor.view.info), message: "选择登录位置" });
+  }
+  start(mode?: "remote-browser" | "client-proxy") {
+    if (mode) {
+      check(!this.task && this.remote === undefined, "LOGIN_CLOSED");
+      this.remote = mode === "remote-browser";
+    }
+    check(this.remote !== undefined, "INVALID_INPUT");
     return (this.task ??= this.run());
   }
   private async run() {
@@ -114,6 +131,7 @@ export class Login {
       const signal = AbortSignal.any([life, g.signal, AbortSignal.timeout(620000)]);
       const p = await m.idle(this.key);
       signal.throwIfAborted();
+      check(!isApiProfile(p), "API_CONFIGURED");
       this.profile = p.id;
       const info = m.view.info!;
       this.title =
@@ -125,13 +143,14 @@ export class Login {
       this.report("waiting", this.remote ? "正在启动远端浏览器…" : "正在核对本机浏览器与 VPS 出口…");
       let c = g.client;
       if (this.remote) {
-        check(info.browser.status === "stopped", "BROWSER_BUSY");
+        check(canUseRemote(info), "REMOTE_UNAVAILABLE");
+        check(info.browser?.status === "stopped", "BROWSER_BUSY");
         if (info.capabilities?.includes("browser-session")) c = c.withBrowserSession(randomUUID());
         this.scoped = c;
         await c.startBrowser({ profileId: p.id, idleTimeoutSec: 600 }, signal);
         opened = true;
       } else {
-        this.local = new LocalLogin(g, this.dir, this.cancel);
+        this.local = this.makeLocal(g, this.dir, this.cancel);
         await this.local.start(signal);
       }
       const mode = this.remote ? "remote-browser" : "client-proxy";
@@ -165,6 +184,8 @@ export class Login {
     } catch (e) {
       const code = errorCode(e);
       const message: Record<string, string> = {
+        REMOTE_UNAVAILABLE: "此节点不支持 VPS 浏览器登录，请升级 VAG 服务端。",
+        API_CONFIGURED: "该槽位已配置 API，无需网页登录。",
         PROFILE_BUSY: "槽位正忙，请等待正在进行的操作结束。",
         BROWSER_BUSY: "远端授权盒已被占用，不会接管其他会话。",
         EGRESS: "隔离浏览器与 VPS 出口不一致或不可验证，已停止授权。",
@@ -172,7 +193,8 @@ export class Login {
         CALLBACK: "回调端口被占用或地址无效。",
         INCOMPLETE_STREAM: "登录流中断，请回到槽位重新核验。",
       };
-      final = ["failure", message[code] ?? "无法确认登录，请重新核验槽位。 " + code];
+      const unsupported = this.remote && e instanceof Error && "status" in e && [404, 405, 501].includes(Number(e.status));
+      final = ["failure", unsupported ? message.REMOTE_UNAVAILABLE : message[code] ?? "无法确认登录，请重新核验槽位。"];
       if (loginStarted) delete m.view.auth[this.key];
     } finally {
       stopStream.abort();

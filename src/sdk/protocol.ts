@@ -10,6 +10,8 @@ export const BROWSER_KEYS = ["Enter", "Backspace", "Tab", "Escape", "ArrowUp", "
 
 export const CLI_IDS = ["claude-code", "codex", "antigravity"] as const;
 export type CliId = typeof CLI_IDS[number];
+export const API_CLI_IDS = ["codex", "claude-code"] as const;
+export type ApiCli = typeof API_CLI_IDS[number];
 export type WorkspaceMode = "local-bridge" | "vps-workspace";
 export type PermissionMode = "plan" | "default" | "auto";
 export type LocalPathPolicy = "sanitize" | "reject";
@@ -74,6 +76,7 @@ export interface NodeInfoResponse {
 export interface CodexApi { baseUrl: string; apiKey: string; model: string }
 /** Only public configuration travels back to a client. */
 export interface ApiSlot {
+  cli: ApiCli;
   profile: string;
   instanceId: string;
   revision: string;
@@ -82,7 +85,7 @@ export interface ApiSlot {
 }
 export const CODEX_DEFAULT_API = "https://api.openai.com/v1";
 export type CodexApiDraft = Partial<CodexApi> &
-  Partial<Pick<ApiSlot, "profile" | "instanceId" | "revision">>;
+  Partial<Pick<ApiSlot, "cli" | "profile" | "instanceId" | "revision">>;
 export type CodexApiAction = "models" | "test" | "create" | "update";
 export interface CodexApiResult { models: string[]; slot?: ApiSlot }
 export interface CreateProfileRequest { cli: CliId }
@@ -93,6 +96,8 @@ export interface ProfileRecord {
   createdAt: number;
 }
 export interface ProfileSummary extends ProfileRecord {
+  /** Older gateways omit this discriminator. Fall back to api or apiModel. */
+  authType?: "account" | "api";
   /** Opaque credential generation, including an initial, not-yet-signed-in slot. */
   accountBinding?: AccountBinding;
   api?: ApiSlot;
@@ -102,6 +107,7 @@ export interface ProfileSummary extends ProfileRecord {
   hasBrowserCache: boolean;
 }
 export interface ListProfilesResponse { profiles: ProfileSummary[] }
+export interface ListApiRolesResponse { slots: ApiSlot[] }
 export interface ProfileLogoutRequest { clearBrowserCache?: boolean }
 export interface ProfileLogoutResponse {
   status: "logged_out";

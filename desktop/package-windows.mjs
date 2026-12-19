@@ -3,7 +3,7 @@ import { mark } from "./electron/mark.js";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { cp, readFile, writeFile, mkdtemp, stat } from "node:fs/promises";
+import { cp, readFile, writeFile, mkdtemp, stat, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { deflateSync, crc32 } from "node:zlib";
 
@@ -11,8 +11,8 @@ if (process.platform !== "win32" || process.arch !== "x64") throw Error("Windows
 const require = createRequire(import.meta.url);
 const pkg = JSON.parse(await readFile("package.json", "utf8"));
 const { name, productName, version } = pkg;
-const output = resolve("../release");
-const app = await mkdtemp("dist/staging-");
+const output = resolve(process.env.VAG_RELEASE_DIR || "../release");
+const app = await mkdtemp(join(process.env.VAG_TEST_TMP ?? "dist", "staging-"));
 await writeFile(
   join(app, "package.json"),
   JSON.stringify({
@@ -131,4 +131,15 @@ const hash = createHash("sha256")
   .update(await readFile(setup))
   .digest("hex");
 await writeFile(setup + ".sha256", hash + "  " + filename + "\n");
+
+// Remove stale installer artifacts from previous versions while leaving logs and manual files intact.
+const currentArtifacts = new Set([filename, filename + ".blockmap", filename + ".sha256"]);
+const escapedProduct = productName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const installerPattern = new RegExp(`^${escapedProduct} Setup .+\\.exe(?:\\.blockmap|\\.sha256)?$`);
+for (const entry of await readdir(output, { withFileTypes: true })) {
+  if (entry.isFile() && installerPattern.test(entry.name) && !currentArtifacts.has(entry.name)) {
+    await rm(join(output, entry.name), { force: true });
+  }
+}
+
 console.log(filename, hash);

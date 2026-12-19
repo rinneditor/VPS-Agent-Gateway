@@ -3,7 +3,6 @@ dist/
 /release/
 docs/[0-9][0-9]_*.md
 
-
 # Local credentials, generated fixtures and personal development notes
 *.pem
 *.key
@@ -12,5 +11,8 @@ docs/[0-9][0-9]_*.md
 .env.*
 !.env.example
 /docs/private/
+/docs/reviews/
+/docs/INDEX.md
+/AGENTS.md
 /private/
 __pycache__/

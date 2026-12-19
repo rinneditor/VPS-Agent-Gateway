@@ -62,7 +62,7 @@ if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash -ne $expe
 </p>
 
 1. **Add a server (添加节点).** Choose Direct connection (直接连接). Enter the IP address or domain, SSH username, and port, then select your private key. You can also use an existing SSH alias. On first connection, compare the SSH host fingerprint with the one shown in your provider’s console.
-2. **Deploy the components.** Open Initialize (初始化), select the gateway, remote desktop, and automatic desktop sign-in, then click 一键部署. Automatic sign-in uses a separate account called `vag-desktop` and requires both password and keyboard-interactive SSH authentication to be disabled.
+2. **Deploy the components.** Open Initialize (初始化), select the gateway, remote desktop, and automatic desktop sign-in, then click 部署所选组件. After an interruption, reconnect and open 继续初始化 to review the remaining components. Automatic sign-in uses a separate account called `vag-desktop` and requires both password and keyboard-interactive SSH authentication to be disabled.
 3. **Open the desktop (打开远程桌面).** On first connection, run `node ~/.vag/bin/vag.mjs desktop status --json` in a trusted SSH session and compare the RDP certificate fingerprint. Once connected, use XFCE in the main window, go full screen, or detach it. Click 管理 to return to your server list.
 
 <details>
@@ -74,21 +74,12 @@ Choose Generate SSH key pair (生成 SSH 密钥对) in the sidebar. Import the p
 
 ## Sign in to an agent
 
-Install the agent CLI on your VPS. Connect to the gateway, click New profile (新建槽位), choose a CLI, and name the profile. To open Chrome on the VPS without starting a full desktop session, click 选择槽位 under 轻量授权盒.
+Install the agent CLI on the VPS and connect to the gateway. In Accounts and APIs (账号与接口), click New profile (新建槽位). Choose the authentication type, agent, and profile ID.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/authorization.png">
-    <img src="docs/images/select-profile.webp" width="710" alt="Opening the remote sign-in window and pointing to the lab profile for Antigravity">
-  </picture><br>
-  <sub>Open a profile directly with 授权盒登录. After signing in, click 核验 to check the CLI’s login status.</sub>
-</p>
+- **Account** — Click 登录 or 重新登录. Sign-in runs in a VPS browser by default. To use an isolated Chrome or Edge profile on Windows, select 本机隔离登录 in the same dialog. Desktop checks the CLI status before confirming success.
+- **API** — Choose Codex or Claude Code, enter a key and model, and leave the base URL blank for the official endpoint. You can test the connection, fetch models, update the endpoint or delete an idle profile. A connection test may incur charges.
 
-- **Use the terminal and browser together** in the full remote desktop. The clipboard works in both directions.
-- **Copy text back to Windows** by copying it in the remote sign-in window and clicking 复制到本机.
-- **Use a local browser** by choosing 本机隔离登录 from the profile menu. This opens a separate Chrome or Edge profile on Windows and keeps your PC’s time zone.
-
-Each profile has its own CLI credentials, sessions, and browser cache. All CLIs on a gateway run under the same operating system account.
+Profile management works without XFCE. CoWork signs in through its own local browser and does not require VAG Desktop. [Desktop guide](desktop/README.md#账号与任务)
 
 ## Speed up remote desktop
 

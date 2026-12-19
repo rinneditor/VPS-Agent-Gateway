@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
+import stat
 import shutil
 import subprocess
 import sys
@@ -38,6 +40,20 @@ def available(port):
     return result.returncode == 0 and not result.stdout.strip()
 
 
+DESKTOP_PACKAGES = ("xrdp", "xorgxrdp", "xfce4-session", "xfwm4", "xfce4-panel", "xfdesktop4",
+                    "xfce4-settings", "xfce4-terminal", "thunar", "dbus-x11", "xauth", "x11-utils",
+                    "x11-xserver-utils", "xinput", "xdg-user-dirs", "fonts-noto-cjk")
+
+
+def desktop_packages_installed():
+    result = run("/usr/bin/dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\n", *DESKTOP_PACKAGES)
+    # dpkg-query returns 1 when some or all of the requested packages are absent.
+    if result.returncode not in (0, 1):
+        return None
+    return {line.partition("\t")[0] for line in result.stdout.decode().splitlines()
+            if line.endswith("\tinstalled")}
+
+
 def regular(path):
     return path.is_file() and not path.is_symlink()
 
@@ -55,16 +71,58 @@ def gateway_state():
     return "blocked"
 
 
-def desktop_state(gateway):
-    if (unit("xrdp.service", "LoadState") == "not-found"
-            and unit("xrdp-sesman.service", "LoadState") == "not-found"
-            and not os.path.lexists("/etc/xrdp") and available(3389)):
-        return "missing"
+def desktop_inspection(gateway, evidence=None):
+    packages = desktop_packages_installed()
+    if packages is None:
+        return "blocked", "unknown"
+    if not set(DESKTOP_PACKAGES).issubset(packages):
+        # Never treat an unowned listener or unmanaged xrdp configuration as a blank machine.
+        if "xrdp" not in packages and (not available(3389) or os.path.lexists("/etc/xrdp") or
+                any(unit(name, "LoadState") != "not-found" for name in ("xrdp.service", "xrdp-sesman.service"))):
+            return "blocked", "conflict"
+        return "missing", "missing"
     if gateway == "ready":
         result = run("/usr/bin/node", str(CLI), "desktop", "status", "--json")
-        if result.returncode == 0 and json.loads(result.stdout).get("ready") is True:
-            return "ready"
-    return "blocked"
+        try:
+            status = json.loads(result.stdout)
+            if (result.returncode == 0 and isinstance(status, dict) and status.get("installed") is True
+                    and status.get("ready") is True and status.get("status") == "ready"
+                    and status.get("protocol") == "rdp" and status.get("listenHost") == "127.0.0.1"
+                    and status.get("port") == 3389 and isinstance(status.get("certificateFingerprint"), str)
+                    and re.fullmatch("[0-9a-f]{64}", status["certificateFingerprint"])):
+                if evidence is not None:
+                    evidence["desktopFingerprint"] = status["certificateFingerprint"]
+                return "ready", "installed"
+        except (ValueError, UnicodeError):
+            pass
+    return "blocked", "installed"
+
+
+def desktop_state(gateway):
+    return desktop_inspection(gateway)[0]
+
+
+def install_desktop():
+    # Only fixed milestones leave this process. Never forward raw CLI output.
+    result = subprocess.run(("/usr/bin/node", str(CLI), "desktop", "setup", "--non-interactive"),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    lines = result.stdout.splitlines()
+    started = b"Installing the XFCE and xrdp packages." in lines
+    updated = b"VAG_DESKTOP_APT_UPDATED" in lines
+    installed = b"VAG_DESKTOP_APT_INSTALLED" in lines
+    if not started:
+        return "DEPLOY_DESKTOP_NOT_RUN"
+    if updated != installed and not result.returncode:
+        return "DEPLOY_DESKTOP_NOT_RUN"
+    state, packages = desktop_inspection("ready")
+    if packages == "missing":
+        return "DESKTOP_APT" if result.returncode and not installed else "DEPLOY_DESKTOP_DEPS"
+    if packages != "installed":
+        return "DEPLOY_CHECK"
+    if result.returncode or state != "ready":
+        return "DEPLOY_DESKTOP"
+    # Older setup versions report the start only. Require a successful exit and fresh dpkg + status checks.
+    return "APT_OK" if installed else "APT_LEGACY_OK"
 
 
 def account_state():
@@ -100,7 +158,10 @@ def inspect():
         vpb = "missing"
     else:
         vpb = "ready" if vpb == "loaded" and unit("vps-proxy.service", "ActiveState") == "active" else "blocked"
-    return dict(gateway=gateway, desktop=desktop_state(gateway), account=account_state() if sudo else "blocked",
+    evidence = {}
+    desktop, dependencies = desktop_inspection(gateway, evidence)
+    return dict(gateway=gateway, desktop=desktop, desktopPackages=dependencies, **evidence,
+                account=account_state() if sudo else "blocked",
                 vpb=vpb, sudo=sudo, ubuntu=ubuntu,
                 supported=bool(ubuntu and os.geteuid() != 0 and os.uname().machine == "x86_64"
                                and Path("/run/systemd/system").is_dir()),
@@ -129,9 +190,15 @@ def install(*args):
 def apply(step, state):
     if not state["supported"] or not state["sudo"]:
         return "DEPLOY_PLATFORM"
+    if step != "gateway" and state["gateway"] != "ready":
+        return "DEPLOY_CONFLICT"
+    if step == "account" and state["desktop"] != "ready":
+        return "DEPLOY_DESKTOP_DEPS" if state["desktop"] == "missing" else "DEPLOY_DESKTOP"
     if state[step] == "ready":
-        return "OK"
-    if state[step] != "missing" or (step != "gateway" and state["gateway"] != "ready"):
+        return "DEPLOY_CONFLICT" if step == "desktop" else "OK"
+    if step == "desktop" and state["desktop"] == "blocked" and state.get("desktopPackages") == "installed":
+        return "DEPLOY_DESKTOP"
+    if state[step] != "missing":
         return "DEPLOY_CONFLICT"
     if step == "gateway":
         if state["desktop"] == "blocked":
@@ -153,8 +220,7 @@ def apply(step, state):
     if step == "desktop":
         if state["disk"] < 1024:
             return "DEPLOY_DISK"
-        ok = install("/usr/bin/node", str(CLI), "desktop", "setup", "--non-interactive")
-        return "OK" if ok and desktop_state("ready") == "ready" else "DEPLOY_DESKTOP"
+        return install_desktop()
     if step == "account" and state["desktop"] == "ready":
         return "OK" if account("ensure") else "RDP_ACCOUNT"
     return "DEPLOY_CONFLICT"
@@ -335,8 +401,13 @@ def main(step):
         return gateway_version()
     if step not in ("gateway", "desktop", "account", "upgrade", "desktopUpgrade", "cliInstall"):
         return "DEPLOY_CONFLICT"
-    fd = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY)
+    # The Node desktop installer takes flock(HOME) itself. Locking HOME here would
+    # cause the child to fail before reaching APT, even on a brand-new node.
+    fd = os.open(HOME / ".vag-initialize.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
+        lock = os.fstat(fd)
+        if not stat.S_ISREG(lock.st_mode) or lock.st_uid != os.geteuid() or lock.st_nlink != 1:
+            return "DEPLOY_CONFLICT"
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if step == "cliInstall":
             return cli_main(step, "CLI_NAME", "CLI_BEFORE", "CLI_TARGET")

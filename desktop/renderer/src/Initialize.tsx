@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Server, Monitor, UserRound, ShieldCheck, X, RefreshCw } from "lucide-react";
+import { remainingPlan } from "../../deployment";
 import {
   proxyMode,
+  type Deployment,
   type VpbUpdate,
   type DeployPhase,
   type DeployPlan,
@@ -13,6 +15,8 @@ const steps = {
   inspect: "正在检查系统和服务",
   gateway: "正在安装网关和运行依赖",
   desktop: "正在安装 XFCE 和 xrdp",
+  apt: "已完成 APT 安装，正在复查桌面依赖",
+  verifyDesktop: "正在验证 xrdp 回环监听和证书指纹",
   account: "正在配置独立桌面用户",
   vpb: "正在安装并验证 VPB",
   verify: "正在验证所选组件",
@@ -41,6 +45,8 @@ export function Initialize({
   const [phase, setPhase] = useState<DeployPhase | undefined>("inspect");
   const [error, setError] = useState("");
   const [done, setDone] = useState(false);
+  const [pending, setPending] = useState<Deployment>();
+  const [apt, setApt] = useState(false);
   const [update, setUpdate] = useState<VpbUpdate>();
   const [updating, setUpdating] = useState("");
   const [notice, setNotice] = useState("");
@@ -58,34 +64,39 @@ export function Initialize({
     }
   }
   const direct = proxyMode(node) === "direct";
-  function load(s: Inventory) {
+  function load(s: Inventory, recovery?: Deployment) {
     setUpdate(undefined);
     setNotice("");
     setState(s);
-    const gateway = s.gateway === "missing" && s.desktop !== "blocked";
-    select({ ...empty, gateway });
+    setPending(recovery);
+    setApt(previous => s.desktopPackages === "installed" && (recovery ? !!recovery.apt : previous));
+    select(remainingPlan(node, s, recovery));
   }
   async function inspect(automatic = false) {
     setPhase("inspect");
     setError("");
     setState(undefined);
     setDone(false);
-    const result = await window.vag.call("inspectNode", { id: node.id });
+    const result = await window.vag.call("inspectNode", { id: node.id }).catch(() => ({ ok: false, error: "DEPLOY_CHECK" } as const));
     setPhase(undefined);
-    if (!result.inventory) {
+    if (!("inventory" in result) || !result.inventory) {
       setError(result.error ?? "DEPLOY_CHECK");
       return;
     }
     const s = result.inventory;
-    if (automatic && s.gateway === "ready" && s.desktop === "ready" && s.account === "ready") {
+    if (automatic && !result.deployment && s.gateway === "ready" && s.desktop === "ready" && s.account === "ready") {
       close();
       return;
     }
-    load(s);
+    load(s, result.deployment);
   }
   useEffect(() => {
     const off = window.vag.listen((e) => {
-      if (e.type === "deployProgress" && e.id === node.id) setPhase(e.phase);
+      if (e.type === "deployProgress" && e.id === node.id) {
+        setPhase(e.phase);
+        if (e.phase === "apt") setApt(true);
+        if (e.components) setState(s => s && { ...s, ...e.components });
+      }
     });
     void inspect(auto);
     return off;
@@ -93,14 +104,21 @@ export function Initialize({
   async function deploy() {
     setPhase("inspect");
     setError("");
-    const result = await window.vag.call("deployNode", { id: node.id, ...plan });
+    setPending(undefined);
+    if (plan.desktop) setApt(false);
+    const result = await window.vag.call("deployNode", { id: node.id, ...plan })
+      .catch(() => ({ ok: false, error: "DEPLOY_FAILED" } as const));
     setPhase(undefined);
     if (result.error === "DECLINED") return;
-    if (result.inventory) {
-      setState(result.inventory);
-      select(empty);
-      setDone(true);
-    } else setError(result.error ?? "DEPLOY_FAILED");
+    if ("inventory" in result && result.inventory && result.ok) {
+      load(result.inventory);
+      const complete = result.inventory.gateway === "ready" && result.inventory.desktop === "ready";
+      setDone(complete);
+      if (!complete) setNotice("已核验所选组件。远程桌面尚未就绪，可继续安装或仅使用网关。");
+    } else {
+      await inspect();
+      setError(result.error ?? "DEPLOY_FAILED");
+    }
   }
   const canUse = !!state?.supported && state.sudo;
   const allowed = {
@@ -109,7 +127,7 @@ export function Initialize({
     account: (plan.gateway || state?.gateway === "ready") && (plan.desktop || state?.desktop === "ready"),
     vpb: direct,
   };
-  const showAccount = plan.desktop || state?.desktop !== "missing";
+  const showAccount = plan.desktop || state?.desktop === "ready";
   const selected = Object.values(plan).some(Boolean);
   return (
     <div className="mask">
@@ -138,14 +156,19 @@ export function Initialize({
           <>
             <div className="initList">
               {components.map(([key, label, Icon]) => {
-                if (key === "account" && !showAccount) return null;
                 const enabled =
                   canUse && state[key] === "missing" && allowed[key] && !done && !phase && !error;
+                const checkingDesktop = key === "desktop" && (phase === "apt" || phase === "verifyDesktop");
+                const aptFailed = key === "desktop" && state.desktop !== "ready" && (error || pending?.failure) === "DESKTOP_APT";
+                const progress = phase === key ? (key === "account" ? "配置中" : "安装中") :
+                  checkingDesktop ? "核验中" : undefined;
                 return (
                   <label key={key} className={key === "account" ? "subOption" : ""}>
                     <Icon />
                     <span>{label}{key !== "gateway" && state[key] === "missing" && <small className="optional">可选</small>}</span>
-                    <small className={state[key]}>{status[state[key]]}</small>
+                    <small className={progress ? "" : aptFailed ? "blocked" : state[key]}>
+                      {progress ?? (aptFailed ? "需检查" : status[state[key]])}
+                    </small>
                     {state[key] === "ready" ? (
                       <CheckCircle2 className="ready" />
                     ) : (
@@ -166,6 +189,21 @@ export function Initialize({
                 );
               })}
             </div>
+            {!phase && !done && state.desktop === "blocked" && state.desktopPackages === "installed" && (
+              <small className="initError">{errors.DEPLOY_DESKTOP}</small>
+            )}
+            {!phase && !done && !error && state.desktop === "missing" && state.gateway === "ready" && (
+              <small>{plan.desktop ? "网关已就绪，继续部署将安装 XFCE 和 xrdp。" : errors.DEPLOY_DESKTOP_DEPS}</small>
+            )}
+            {!phase && !error && pending && (
+              <small role="status">
+                {pending.failure === "SSH_DOWN" ? "上次部署时 SSH 连接中断，现已恢复。" :
+                  pending.failure ? "上次部署未完成。" + (errors[pending.failure] ?? "") : "上次部署中断。"}
+                已重新检测节点。{selected ? "可继续部署勾选的组件。" : "请核对各组件的状态。"}
+              </small>
+            )}
+            {apt && phase !== "apt" && <small>已完成 APT 安装，已核对 XFCE 和 xrdp 软件包。</small>}
+            {notice && state.vpb !== "ready" && <small role="status">{notice}</small>}
             {state.vpb === "ready" && !phase && (
               <div className="vpbVersions">
                 <div>
@@ -207,7 +245,7 @@ export function Initialize({
                         安装 Node.js、Chrome 和系统依赖。{!state.swap && "将创建约 2 GiB Swap 并写入 fstab。"}
                       </small>
                     )}
-                    {!showAccount && <small>只安装网关即可使用授权盒和管理账号，之后可随时加装桌面。</small>}
+                    {!showAccount && <small>只安装网关即可管理账号与接口，之后可随时加装桌面。</small>}
                     {plan.desktop && <small>桌面仅监听 VPS 回环地址，通过 SSH 连接。</small>}
                     {plan.account && <small>创建无 sudo 权限的独立用户 vag-desktop。</small>}
                     {plan.vpb && (

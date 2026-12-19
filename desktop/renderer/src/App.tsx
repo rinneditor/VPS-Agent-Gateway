@@ -13,7 +13,6 @@ import {
   Layers3,
   CirclePlus,
   ChevronRight,
-  UserRoundPlus,
   Copy,
   ShieldCheck,
   Cable,
@@ -22,9 +21,7 @@ import {
   UserRound,
   Activity,
   Trash2,
-  LogOut,
   Gauge,
-  MoreHorizontal,
   Clock3,
   PanelTop,
   FolderOpen,
@@ -41,9 +38,11 @@ import {
   type NodeConfig,
   type Operation,
 } from "../../shared";
-import type { ProfileSummary } from "vps-agent-gateway/protocol";
+import type { ApiSlot, ProfileSummary } from "vps-agent-gateway/protocol";
 import { GenerateKey, type KeyRequest } from "./GenerateKey";
-import { ProfileFields } from "./ProfileFields";
+import { ApiFields, apiInput, ProfileFields } from "./ProfileFields";
+import { ProfileGroups } from "./ProfileGroups";
+import { apiBinding } from "../../profiles";
 import { UpdateDialog } from "./UpdateDialog";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { NodeUpdates } from "./NodeUpdates";
@@ -60,12 +59,6 @@ const desktop = {
   unconfigured: "尚未配置桌面",
   stopped: "桌面服务已停止",
 };
-const authLabels = {
-  authenticated: "已登录",
-  unauthenticated: "未登录",
-  expired: "已过期",
-  unknown: "无法确认",
-};
 const names = { "claude-code": "Claude Code", codex: "Codex", antigravity: "Antigravity" };
 const errors: Record<string, string> = {
   DEPLOY_PLATFORM: "需要 Ubuntu 22.04、24.04 或 26.04 x64、systemd 和支持免密 sudo 的普通用户。",
@@ -73,6 +66,10 @@ const errors: Record<string, string> = {
   DEPLOY_CONFLICT: "服务状态已变更或存在残留配置，已停止部署。",
   API_CONFIG: "请检查 Base URL、密钥和模型 ID。非回环地址需要 HTTPS。",
   API_EXISTS: "该槽位已存在，请使用新的槽位 ID。",
+  API_CHANGED: "接口配置已变更，请刷新后重新操作。",
+  API_KEY_REQUIRED: "更换接口地址时请填写新的密钥。",
+  API_TARGET: "该 Agent 不允许此服务地址，请核对节点配置。",
+  API_TEST_FAILED: "接口请求未通过，请检查服务地址、模型和密钥。",
   API_UPGRADE: "请先更新 VAG 服务端。",
   API_DENIED: "密钥无效或没有访问权限。",
   API_LIMIT: "服务商限流或额度不足。",
@@ -92,10 +89,12 @@ const errors: Record<string, string> = {
   DEPLOY_SWAP: "检测到未启用的 /swapfile，已保留原文件。",
   DEPLOY_GATEWAY: "网关未通过安装或健康检查，请检查软件源、磁盘与 vag 用户服务。",
   DESKTOP_PLAN: "更新还涉及其他依赖，请在节点上检查 APT 更新计划。",
-  DESKTOP_APT: "桌面软件包更新未完成，请检查 APT 软件源和安装状态。",
+  DESKTOP_APT: "APT 安装或更新失败，请检查软件源、包管理器锁和磁盘空间。",
   DESKTOP_SUDO: "更新桌面需要免密 sudo 权限。",
   DESKTOP_MISSING: "未安装远程桌面。",
-  DEPLOY_DESKTOP: "桌面未就绪，请检查 XFCE 和 xrdp 服务。",
+  DEPLOY_DESKTOP: "桌面依赖已安装，但 XFCE/xrdp 未就绪，请检查服务状态、回环监听和证书。",
+  DEPLOY_DESKTOP_NOT_RUN: "桌面安装阶段未执行，未检测到 APT 安装记录。请重新检测后重试。",
+  DEPLOY_DESKTOP_DEPS: "远程桌面依赖尚未安装，请重新运行节点初始化并勾选远程桌面 · XFCE。",
   DEPLOY_TIMEOUT: "等待超时，远端安装可能仍在运行。",
   DEPLOY_FAILED: "部署未完成，已安装的组件会保留。",
   VPB_CONFIG: "VPB 参数无效或已过期。请断开节点，在设置中重新导入。",
@@ -161,7 +160,6 @@ const time = (t?: number | null) => (t ? new Date(t).toLocaleTimeString("zh-CN",
 type Modal = {
   title: string;
   body: ReactNode;
-  boxId?: string;
   submit?: (d: FormData) => Promise<boolean>;
   label?: string;
   danger?: boolean;
@@ -461,6 +459,8 @@ function App() {
   const [init, setInit] = useState<{ id: string; auto: boolean }>();
   const initializing = nodes.find((n) => n.config.id === init?.id);
   const timer = useRef<number>(0);
+  const recovered = useRef(new Set<string>());
+  const slots = useRef<HTMLDivElement>(null);
   const view = nodes.find((n) => n.config.id === selected) ?? nodes[0],
     node = view?.config,
     online = view?.state === "online";
@@ -476,6 +476,17 @@ function App() {
     const timer = window.setTimeout(() => void window.vag.call("discoverDesktop", { id: node.id }), 350);
     return () => window.clearTimeout(timer);
   }, [node?.id, desktopUnknown, init, updatesId, view?.state]);
+  useEffect(() => {
+    if (!node || !online) {
+      if (node) recovered.current.delete(node.id);
+      return;
+    }
+    if (init) { recovered.current.add(init.id); return; }
+    if (view.deployment && !rdp && !modal && !updatesId && !connectionId && !recovered.current.has(node.id)) {
+      recovered.current.add(node.id);
+      setInit({ id: node.id, auto: true });
+    }
+  }, [node?.id, online, !!view?.deployment, init, rdp, modal, updatesId, connectionId]);
   const popup = (v: string) => {
     message(v);
     clearTimeout(timer.current);
@@ -484,7 +495,7 @@ function App() {
   async function call(op: Operation, a: Record<string, unknown> = {}) {
     const result = await window.vag.call(op, op === "save" || op === "quit" ? a : { id: node?.id, ...a });
     if (!result.ok && result.error !== "DECLINED")
-      popup(errors[result.error!] ?? "操作未完成 · " + result.error);
+      popup(errors[result.error!] ?? "操作未完成，请刷新后重试。");
     if (result.id) select(result.id);
     if (op === "save" && result.ok && result.id && !a.id) setInit({ id: result.id, auto: true });
     if (result.ok && op === "cancel") popup("已请求中止，正在等待任务退出。");
@@ -606,22 +617,40 @@ function App() {
   }
   function create() {
     setModal({
-      title: "新建账号槽位",
+      title: "新建槽位",
       label: "创建槽位",
-      body: (
-        <>
-          <p>
-            {node.name} · {node.sshAlias}
-          </p>
-          <ProfileFields id={node.id} info={info!} errors={errors} names={names} />
-        </>
-      ),
-      submit: (f) => {
-        if (f.has("pending")) return Promise.resolve(false);
-        if (!f.has("apiKey")) return call("create", Object.fromEntries(f));
-        return call("apiCreate", { profile: f.get("profile"), baseUrl: String(f.get("baseUrl")).trim(),
-          apiKey: String(f.get("apiKey")).trim(), model: String(f.get("model")).trim() });
+      body: <>
+        <p>{node.name} · {node.sshAlias}</p>
+        <ProfileFields id={node.id} info={info!} errors={errors} names={names} />
+      </>,
+      submit: f => {
+        const target = { profile: f.get("profile"), cli: f.get("cli") };
+        return f.has("apiKey") ? call("apiCreate", { ...target, ...apiInput(f) }) : call("create", target);
       },
+    });
+  }
+  function updateApi(slot: ApiSlot, selected?: string) {
+    setModal({
+      title: "更新接口 · " + slot.profile,
+      label: "更新接口",
+      body: <>
+        <b>{node.name} · {names[slot.cli]}</b>
+        <ApiFields id={node.id} cli={slot.cli} errors={errors} slot={slot} selected={selected} />
+      </>,
+      submit: f => call("apiUpdate", { ...apiBinding(slot), ...apiInput(f) }),
+    });
+  }
+  function confirmApiDelete(slot: ApiSlot) {
+    setModal({
+      title: "删除 API 槽位",
+      label: "删除",
+      danger: true,
+      body: <>
+        <b>{node.name} · {slot.profile} · {names[slot.cli]}</b>
+        <p>仅在槽位空闲且配置未变更时删除。接口凭据和会话将永久移除。</p>
+        <label>输入 {slot.profile} 确认删除<input required name="confirmation" pattern={slot.profile} /></label>
+      </>,
+      submit: f => call("apiDelete", { ...apiBinding(slot), confirmation: f.get("confirmation") }),
     });
   }
   function confirmChange(op: "clear" | "logout" | "delete", p: ProfileSummary) {
@@ -662,9 +691,9 @@ function App() {
   const routeError = recent?.status === "failed" ? recent.code : undefined;
   const gatewayRoute = node ? lineName(node, "gateway") : "直连";
   const desktopRoute = node ? lineName(node, "desktop") : "直连";
-  function openBox() {
+  function openProfiles() {
     setTab(0);
-    setModal({ title: "轻量授权盒", body: null, boxId: node.id });
+    slots.current?.scrollIntoView({ block: "start", behavior: "smooth" });
     void call(online ? "refresh" : "connect");
   }
   const count = nodes.filter((n) => n.state === "online").length;
@@ -769,7 +798,7 @@ function App() {
                 title="检查并部署节点"
               >
                 <Server />
-                初始化
+                {view.deployment ? "继续初始化" : "初始化"}
               </button>
               <button className="plain updateEntry" title="检查 VAG 服务端和 VPB 更新"
                 disabled={!!rdp || view.state === "connecting" || view.state === "retry"}
@@ -823,7 +852,7 @@ function App() {
                   {errors[code] || code}
                   {(code === "SSH_PROXY" || code.startsWith("VPB_")) &&
                     ["desktop", "vpb-desktop"].includes(proxyMode(node)) &&
-                    "可单独使用轻量授权盒。"}
+                    "可单独连接网关管理账号与接口。"}
                 </div>
               ),
           )}
@@ -851,7 +880,7 @@ function App() {
                   )}
                 </div>
                 <h2>
-                  {desktopUnknown ? "连接节点" : gatewayOnly ? "轻量授权盒" : rdp?.embedded
+                  {desktopUnknown ? "连接节点" : gatewayOnly ? "账号与接口" : rdp?.embedded
                     ? "桌面会话"
                     : rdp?.stage === "opened"
                       ? "已唤起远程桌面"
@@ -860,7 +889,7 @@ function App() {
                         : "远程桌面"}
                 </h2>
                 <p>
-                  {desktopUnknown ? "可直接打开桌面，或使用轻量授权盒登录 CLI。" : gatewayOnly ? "在远端浏览器中登录 CLI，无需安装远程桌面。" : rdp?.port
+                  {desktopUnknown ? "连接网关即可管理账号与 API 接口。" : gatewayOnly ? "管理 CLI 账号和 API 接口，无需安装远程桌面。" : rdp?.port
                     ? "127.0.0.1:" + rdp.port + " · TLS 已核验"
                     : online
                       ? d
@@ -870,9 +899,9 @@ function App() {
                 </p>
                 <div>
                   {gatewayOnly ? (
-                    <button className="primary" disabled={view.state === "connecting" || view.state === "retry"} onClick={openBox}>
+                    <button className="primary" disabled={view.state === "connecting" || view.state === "retry"} onClick={openProfiles}>
                       <PanelTop />
-                      {online ? "选择账号槽位" : "连接并打开授权盒"}
+                      {online ? "管理账号与接口" : "连接并管理槽位"}
                     </button>
                   ) : rdp?.embedded ? (
                     <>
@@ -904,8 +933,8 @@ function App() {
                         {rdp ? "正在核验…" : view.state === "connecting" ? "正在连接…" : "打开远程桌面"}
                       </button>
                       {desktopUnknown ? (
-                        <button disabled={view.state === "connecting"} onClick={openBox}>
-                          <PanelTop /> 轻量授权盒
+                        <button disabled={view.state === "connecting"} onClick={openProfiles}>
+                          <PanelTop /> 账号与接口
                         </button>
                       ) : <button
                         disabled={!!rdp}
@@ -972,13 +1001,13 @@ function App() {
                 </strong>
                 <ChevronRight />
               </button>
-              <button className="metric" onClick={openBox} title="只传输 VPS 浏览器画面，无需打开远程桌面">
+              <button className="metric" onClick={openProfiles} title="查看账号与 API 槽位">
                 <PanelTop />
-                <span>轻量授权盒 · {gatewayRoute}</span>
+                <span>账号与接口 · {gatewayRoute}</span>
                 <strong>
                   {online && info?.browser && info.browser.status !== "stopped"
                     ? (info.browser.profileId ?? "使用中")
-                    : "选择槽位"}
+                    : "管理槽位"}
                 </strong>
                 <ChevronRight />
               </button>
@@ -986,11 +1015,11 @@ function App() {
               )}
             </div>
           </section>
-          {online && d && d.status !== "unconfigured" && !d.ready && <div className="warning">{d.detail}</div>}
-          <div className="box">
+          {online && d && d.status !== "unconfigured" && !d.ready && <div className="warning">{errors.DEPLOY_DESKTOP}</div>}
+          <div className="box" ref={slots}>
             <div className="tabs">
               <div className="segments" role="group" aria-label="节点管理">
-                {["账号槽位", "活跃任务", "节点信息"].map((s, i) => (
+                {["账号与接口", "活跃任务", "节点信息"].map((s, i) => (
                   <button
                     key={i}
                     onClick={() => {
@@ -1023,12 +1052,12 @@ function App() {
                   <b>
                     {view.state === "connecting"
                       ? "正在连接网关…"
-                      : ["连接后管理账号槽位", "连接后查看活跃任务", "连接后查看节点信息"][tab]}
+                      : ["连接后管理账号与接口", "连接后查看活跃任务", "连接后查看节点信息"][tab]}
                   </b>
                   <small>
                     {
                       [
-                        "查看登录状态，管理远端的 CLI 账号。",
+                        "管理远端 CLI 账号和 API 接口。",
                         "查看此节点上正在运行的任务。",
                         "查看网关信息和已安装的 CLI。",
                       ][tab]
@@ -1042,79 +1071,9 @@ function App() {
                   )}
                 </div>
               ) : tab === 0 ? (
-                <>
-                  {profiles?.length ? (
-                    profiles.map((p) => {
-                      const k = profileKey(p),
-                        auth = view.auth[k],
-                        busy = p.busy || !!p.activeRunIds.length;
-                      return (
-                        <div className="row" key={k}>
-                          <div className="tile">
-                            <UserRound />
-                          </div>
-                          <div className="grow">
-                            <b>
-                              {p.id} · {names[p.cli]}
-                            </b>
-                            <small>
-                              {busy ? "使用中 · " : ""}
-                              {p.apiModel ? "API · " + p.apiModel : p.hasBrowserCache ? "有浏览器缓存" : "无浏览器缓存"}
-                            </small>
-                          </div>
-                          <div className="grow">
-                            <span>
-                              {!online ? "状态待核实" : auth ? authLabels[auth.status] : "尚未核验"}{" "}
-                              {auth?.accountHint}
-                            </span>
-                            <small>{time(auth?.updatedAt)}</small>
-                          </div>
-                          <button disabled={!online || busy} onClick={() => call("auth", { key: k })}>
-                            核验
-                          </button>
-                          {!p.apiModel && <button disabled={!online || busy} onClick={() => call("remote", { key: k })}>
-                            授权盒登录
-                          </button>}
-                          <div className="relative">
-                            <button
-                              title="更多操作"
-                              disabled={!online || busy}
-                              className="icon"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setMenu(menu === k ? "" : k);
-                              }}
-                            >
-                              <MoreHorizontal />
-                            </button>
-                            {menu === k && (
-                              <div className="popover">
-                                {!p.apiModel && <button onClick={() => call("proxy", { key: k })}>本机隔离登录</button>}
-                                <button onClick={() => confirmChange("clear", p)}>清理浏览器缓存</button>
-                                <button onClick={() => confirmChange("logout", p)}>
-                                  <LogOut />
-                                  登出
-                                </button>
-                                <button className="danger" onClick={() => confirmChange("delete", p)}>
-                                  <Trash2 />
-                                  删除槽位
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div className="empty">
-                      <span className="emptyIcon">
-                        <UserRoundPlus />
-                      </span>
-                      <b>暂无账号槽位</b>
-                      <small>创建槽位后，可在 VPS 或本机隔离浏览器中登录。</small>
-                    </div>
-                  )}
-                </>
+                <ProfileGroups view={view} names={names} errors={errors} menu={menu} setMenu={setMenu}
+                  account={(op, key) => void call(op, { key })} change={confirmChange}
+                  update={updateApi} remove={confirmApiDelete} tasks={() => setTab(1)} />
               ) : tab === 1 ? (
                 <>
                   {runs?.length ? (
@@ -1177,9 +1136,9 @@ function App() {
             </div>
           </div>
           <footer>
-            <span title={gatewayOnly ? "授权页面在远端节点中打开" : "内嵌桌面使用专用账户自动登录，外部客户端需手动登录。"}>
+            <span title={gatewayOnly ? "可管理账号与 API，无需安装远程桌面。" : "内嵌桌面使用专用账户自动登录，外部客户端需手动登录。"}>
               <ShieldCheck />
-              {gatewayOnly ? "远端浏览器授权" : "内嵌桌面自动登录"}
+              {gatewayOnly ? "网关管理" : "内嵌桌面自动登录"}
             </span>
             <span title="网关请求耗时包含服务端处理时间">
               {!gatewayOnly && online && view.gatewayMs && "网关 · " + gatewayRoute + " " + view.gatewayMs + " ms · "}
@@ -1200,10 +1159,14 @@ function App() {
             aria-label={modal.title}
             onSubmit={async (e) => {
               e.preventDefault();
-              if (saving) return;
+              const form = e.currentTarget;
+              const fields = new FormData(form);
+              if (saving || fields.has("pending")) return;
+              const secret = form.elements.namedItem("apiKey");
+              if (secret instanceof HTMLInputElement) secret.value = "";
               setSaving(true);
               try {
-                if (await modal.submit?.(new FormData(e.currentTarget))) setModal(undefined);
+                if (await modal.submit?.(fields)) setModal(undefined);
               } finally {
                 setPhase(undefined);
                 setSaving(false);
@@ -1222,67 +1185,13 @@ function App() {
                 <X />
               </button>
             </header>
-            {modal.boxId === undefined ? (
-              <div className="modalBody" inert={saving}>
-                {modal.body}
-              </div>
-            ) : (
-              modal.boxId === node?.id && (
-                <>
-                  <small>
-                    {node.name} · 网关{gatewayRoute}。在 VPS 上打开浏览器，仅传输授权画面。
-                  </small>
-                  {!online ? (
-                    <p>
-                      {view.state === "connecting"
-                        ? "正在连接网关…"
-                        : (errors[view.error ?? ""] ?? "等待网关连接")}
-                    </p>
-                  ) : (
-                    <>
-                      {profiles?.some(p => !p.apiModel) ? (
-                        profiles.filter(p => !p.apiModel).map((p) => (
-                          <button
-                            className="boxChoice"
-                            type="button"
-                            key={profileKey(p)}
-                            disabled={p.busy || !!p.activeRunIds.length}
-                            onClick={() => {
-                              setModal(undefined);
-                              void call("remote", { key: profileKey(p) });
-                            }}
-                          >
-                            <UserRound />
-                            <b>{p.id}</b>
-                            <small>
-                              {names[p.cli]}
-                              {p.busy || !!p.activeRunIds.length ? " · 使用中" : ""}
-                            </small>
-                            <ChevronRight />
-                          </button>
-                        ))
-                      ) : (
-                        <p>没有需要网页登录的槽位。API 槽位无需打开授权盒。</p>
-                      )}
-                      <button type="button" onClick={create}>
-                        <Plus />
-                        新建槽位
-                      </button>
-                    </>
-                  )}
-                </>
-              )
-            )}
-            {!modal.boxId && (
-              <div className="right">
-                <button type="button" disabled={saving} onClick={() => setModal(undefined)}>
-                  取消
-                </button>
-                <button className={modal.danger ? "red" : "primary"} disabled={saving}>
-                  {saving ? (phase ? phases[phase] : "处理中…") : (modal.label ?? "确认")}
-                </button>
-              </div>
-            )}
+            <div className="modalBody" inert={saving}>{modal.body}</div>
+            <div className="right">
+              <button type="button" disabled={saving} onClick={() => setModal(undefined)}>取消</button>
+              <button className={modal.danger ? "red" : "primary"} disabled={saving}>
+                {saving ? (phase ? phases[phase] : "处理中…") : (modal.label ?? "确认")}
+              </button>
+            </div>
           </form>
         </div>
       )}

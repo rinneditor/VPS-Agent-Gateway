@@ -8,11 +8,13 @@ import type { DesktopStatus } from "vps-agent-gateway/protocol";
 import { check, Fault, Store } from "./store";
 import { forward, type Gateway } from "./tunnel";
 import type { NodeConfig, View } from "../shared";
+import { publicInfo } from "../profiles";
 
 export function ready(d?: DesktopStatus) {
   check(d, "RDP_UNSUPPORTED");
   check(
-    d.status === "ready" &&
+    d.installed === true &&
+      d.status === "ready" &&
       d.ready === true &&
       d.protocol === "rdp" &&
       d.listenHost === "127.0.0.1" &&
@@ -77,7 +79,7 @@ export class Desktop {
     try {
       const info = await g.request((c, s) => c.info(AbortSignal.any([s, active.signal])));
       active.signal.throwIfAborted();
-      this.view.info = info;
+      this.view.info = publicInfo(info);
       const expected = ready(info.desktop);
       const link = (tunnel = await this.open(node, 3389, active.signal, node.rdpLocalPort));
       link.signal.addEventListener(

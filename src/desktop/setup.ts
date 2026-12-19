@@ -296,8 +296,10 @@ export async function configureDesktopSystem(user: Pick<UserInfo<string>, "usern
       await systemctl(["mask", "--runtime", ...XRDP_UNITS], "Could not secure xrdp units before installing packages.");
       report("Installing the XFCE and xrdp packages.");
       await admin("/usr/bin/apt-get", ["update"], "APT could not update its package index.");
+      report("VAG_DESKTOP_APT_UPDATED");
       await admin("/usr/bin/env", ["DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install",
         "-y", "--no-install-recommends", "-o", "DPkg::Options::=--force-confold", ...missing], "APT could not install the desktop packages.");
+      report("VAG_DESKTOP_APT_INSTALLED");
       if (newUnits.length) await systemctl(["disable", ...newUnits], "Could not keep newly installed xrdp units disabled before configuration.");
     }
     const xrdp = await prepareConfig(vagHome, "xrdp.ini", xrdpIni, patchXrdpIni);
