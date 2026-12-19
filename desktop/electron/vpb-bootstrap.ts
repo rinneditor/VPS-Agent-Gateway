@@ -5,7 +5,7 @@ import type { NodeConfig, VpbPhase } from "../shared";
 import { check, Fault } from "./store";
 import { options, ssh, sshError } from "./tunnel";
 import reader from "./vpb-profile.py";
-import { latest, bundled, baseDigest, newer, stable } from "./vpb-release";
+import { lookup, download, latest, bundled, baseDigest, newer, stable } from "./vpb-release";
 
 type Setup = { address?: string; port: number };
 const remoteErrors = new Set([
@@ -155,7 +155,8 @@ export async function manageVpb(
   signal: AbortSignal,
   confirm?: (from: string, to: string) => Promise<boolean>,
   execute = run,
-  resolveRelease = latest,
+  resolveRelease = lookup,
+  fetchScript = download,
 ) {
   const status = async () => {
     const raw = await execute(
@@ -190,7 +191,7 @@ export async function manageVpb(
     }
   };
   const { current, digest } = await status();
-  const release = await resolveRelease(signal);
+  const release = await resolveRelease(signal, !!confirm);
   const result = {
     current,
     latest: release.version,
@@ -198,10 +199,12 @@ export async function manageVpb(
     canUpgrade: release.kind === "stable" && (current === "早期版" || newer(release.version, current)),
   };
   if (!confirm) return result;
-  check(result.canUpgrade, "VPB_CHANGED");
+  check(result.canUpgrade && release.kind === "stable", "VPB_CHANGED");
   check(await confirm(current, release.version), "DECLINED");
   signal.throwIfAborted();
-  const out = await execute(node, signal, "install", transfer(release, { expected: digest }));
+  const script = await fetchScript(release, signal);
+  signal.throwIfAborted();
+  const out = await execute(node, signal, "install", transfer(script, { expected: digest }));
   if (remoteErrors.has(out)) throw new Fault(out);
   check(out === "VPB_UPGRADED", "VPB_INSTALL");
   const after = await status();

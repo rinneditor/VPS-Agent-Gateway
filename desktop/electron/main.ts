@@ -25,6 +25,7 @@ import { Desktop } from "./rdp";
 import { Login } from "./login";
 import { validate } from "./ipc";
 import { bindVpb, importVpb } from "./vpb";
+import { lookup } from "./vpb-release";
 import { setupOptions, manageVpb } from "./vpb-bootstrap";
 import { probeRoute } from "./route";
 import { inspectNode, deployNode, manageAgents, manageGateway, manageRemoteDesktop } from "./initialize";
@@ -42,6 +43,7 @@ const nodes = new Map<string, NodeEntry>();
 const logins = new Map<BrowserWindow, Login>();
 const generatedKeys = new Map<string, { path: string; publicKey: string }>();
 const chosenKeys = new Set<string>();
+const versionChecks = new Set<AbortController>();
 const initializing = new Set<string>();
 const imports = new Set<AbortController>();
 const cleanup = new Set<Promise<void>>();
@@ -193,7 +195,7 @@ async function quit() {
   exiting = true;
   await tokenClipboard.clear();
   updateJob?.abort();
-  for (const request of imports) request.abort();
+  for (const request of [...imports, ...versionChecks]) request.abort();
   await Promise.allSettled([...nodes.values()].map(stop));
   await Promise.allSettled([...cleanup]);
   tray?.destroy();
@@ -618,8 +620,10 @@ async function boot() {
         check(!initializing.has(id) && !imports.size, "DEPLOY_BUSY");
         check(!rdp && state !== "connecting" && state !== "retry", "DISCONNECT_FIRST");
         const job = new AbortController();
-        imports.add(job);
-        initializing.add(id);
+        const reading = ["checkRemoteDesktop", "checkGateway", "checkVpb"].includes(op);
+        const jobs = reading ? versionChecks : imports;
+        jobs.add(job);
+        if (!reading) initializing.add(id);
         try {
           entry.monitor.cancelDiscovery();
           if (op === "checkAgents" || op === "installAgent") {
@@ -695,6 +699,8 @@ async function boot() {
                     return choice.response === 1;
                   }
                 : undefined,
+              undefined,
+              (signal, force) => lookup(signal, force || a.refresh === true),
             );
             return { ok: true, update };
           }
@@ -740,8 +746,8 @@ async function boot() {
           if (entry.monitor.view.state === "online") await entry.monitor.refresh().catch(() => {});
           return { ok: true, inventory };
         } finally {
-          imports.delete(job);
-          initializing.delete(id);
+          jobs.delete(job);
+          if (!reading) initializing.delete(id);
         }
       }
       if (op === "pickIdentity") {

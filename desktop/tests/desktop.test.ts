@@ -1129,7 +1129,7 @@ test("OpenSSH key pair matches, never overwrites either file and leaves no stagi
   assert.equal(readFileSync(pair.path + ".pub", "utf8").trim(), pub);
 });
 
-import { latest, bundled, newer } from "../electron/vpb-release";
+import { latest, bundled, newer, releaseLookup, download } from "../electron/vpb-release";
 import { manageVpb } from "../electron/vpb-bootstrap";
 const stableSource = Buffer.concat([bundled.source, Buffer.from("\n# VAG-VPB-1 v1.2.3\n")]);
 const stableHash = createHash("sha256").update(stableSource).digest("hex");
@@ -1184,8 +1184,46 @@ test("no release or network failure uses bundled installer, cancellation never i
     /abort/i,
   );
 });
+test("VPB checks cache metadata only, honor refresh and retry network failures", async () => {
+  let calls = 0, time = 0;
+  const signal = new AbortController().signal;
+  const lookup = releaseLookup(async (url, init) => {
+    assert.match(String(url), /^https:\/\/api[.]github[.]com\//);
+    assert.equal(init?.credentials, "omit");
+    calls++;
+    return calls === 1 ? new Response(null, { status: 503 }) : Response.json(releaseFixture);
+  }, () => time);
+  assert.equal((await lookup(signal)).kind, "offline");
+  assert.equal((await lookup(signal)).kind, "stable");
+  assert.equal((await lookup(signal)).version, "v1.2.3");
+  assert.equal(calls, 2);
+  time += 300001;
+  await lookup(signal);
+  await lookup(signal, true);
+  assert.equal(calls, 4);
+  await assert.rejects(lookup(AbortSignal.abort()), /abort/i);
+});
+test("VPB permits one GitHub asset redirect and rejects a different host", async () => {
+  const signal = new AbortController().signal;
+  const asset = await releaseLookup(async () => Response.json(releaseFixture))(signal);
+  assert.ok(asset.kind === "stable");
+  const redirect = (location: string) => new Response(null, { status: 302, headers: { location } });
+  await assert.rejects(download(asset, signal, async () => redirect("https://example.org/test")), /VPB_RELEASE/);
+  const url = "https://release-assets.githubusercontent.com/signed";
+  const result = await download(asset, signal, async input =>
+    input === url ? new Response(stableSource) : redirect(url));
+  assert.equal(result.digest, stableHash);
+  assert.doesNotThrow(() => validate(false, "checkVpb", { id: "one", refresh: true }));
+  assert.throws(() => validate(false, "checkVpb", { id: "one", refresh: "yes" }));
+});
 test("VPB upgrades require confirmation and re-read the installed hash", async () => {
   const signal = new AbortController().signal;
+  let downloads = 0;
+  const lookup = releaseLookup(async () => Response.json(releaseFixture));
+  const fetchScript: typeof download = (asset, s) => download(asset, s, async () => {
+    downloads++;
+    return new Response(stableSource);
+  });
   let writes = 0;
   const execute = async (_n: unknown, _s: unknown, kind: string, script?: string) => {
     if (kind === "read")
@@ -1196,18 +1234,19 @@ test("VPB upgrades require confirmation and re-read the installed hash", async (
     assert.ok(script?.includes('DIGEST = "' + stableHash + '"'));
     return "VPB_UPGRADED";
   };
-  assert.equal((await manageVpb(node, signal, undefined, execute, () => testRelease())).canUpgrade, true);
+  assert.equal((await manageVpb(node, signal, undefined, execute, lookup, fetchScript)).canUpgrade, true);
   await assert.rejects(
     manageVpb(
       node,
       signal,
       async () => false,
       execute,
-      () => testRelease(),
+      lookup, fetchScript,
     ),
     /DECLINED/,
   );
   assert.equal(writes, 0);
+  assert.equal(downloads, 0);
   assert.equal(
     (
       await manageVpb(
@@ -1215,7 +1254,7 @@ test("VPB upgrades require confirmation and re-read the installed hash", async (
         signal,
         async () => true,
         execute,
-        () => testRelease(),
+        lookup, fetchScript,
       )
     ).current,
     "v1.2.3",
@@ -1226,11 +1265,12 @@ test("VPB upgrades require confirmation and re-read the installed hash", async (
       signal,
       async () => true,
       execute,
-      () => testRelease(),
+      lookup, fetchScript,
     ),
     /VPB_CHANGED/,
   );
   assert.equal(writes, 1);
+  assert.equal(downloads, 1);
   for (const op of ["checkVpb", "upgradeVpb"]) {
     assert.throws(() => validate(true, op, { id: "one" }));
     assert.throws(() => validate(false, op, { id: "one", source: "script" }));

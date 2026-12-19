@@ -66,6 +66,10 @@ export function validate(login: boolean, op: unknown, raw: unknown) {
     else {
       validId(a.id);
       keys = ["id"];
+      if (op === "checkVpb" && a.refresh !== undefined) {
+        keys.push("refresh");
+        check(a.refresh === true);
+      }
       if (op === "copyConnection") {
         keys.push("field");
         check(["host", "username", "port", "identityFile"].includes(String(a.field)) && typeof a.field === "string");

@@ -58,7 +58,9 @@ if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash -ne $expe
 
 ### VPB 版本管理
 
-新装优先使用兼容的 GitHub 正式版，暂无正式版或网络不可用时使用内置脚本。已有节点进入「初始化 → VPB 版本 → 检查更新」，断开节点后可确认升级。升级会短暂重启代理服务。
+新装优先使用兼容的 GitHub 正式版，暂无正式版或网络不可用时使用内置脚本。已有节点进入「节点更新」，VAG、VPB 和远程桌面会并行检查。断开节点后即可升级已检查完的组件，无需等其他检查结束。
+
+Desktop 通过 Electron 的系统代理设置访问 GitHub。VPB 检查只读取发布信息，成功结果在内存中缓存 5 分钟。「重新检查」会跳过缓存。升级前会重新核对版本，确认后才下载并校验安装脚本。升级会短暂重启代理服务。
 
 <p align="center">
   <img src="../docs/images/upgrade.png" width="360" alt="在节点初始化中检查 VPB 的已安装版本和可用更新">

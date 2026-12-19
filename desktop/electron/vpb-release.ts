@@ -39,12 +39,52 @@ async function body(res: Response, limit: number) {
   }
   return Buffer.concat(chunks);
 }
-export async function latest(signal: AbortSignal, request = fetch) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(14000)]);
-  const get = async (url: string) => {
+type Request = typeof fetch;
+const electronFetch: Request = async (url, init) => {
+  const { net } = await import("electron");
+  if (!String(url).startsWith("https://github.com/")) return net.fetch(String(url), init);
+  // net.fetch rejects manual redirects. Expose the first hop for the asset allowlist.
+  const signal = init?.signal;
+  signal?.throwIfAborted();
+  return new Promise<Response>((resolve, reject) => {
+    const req = net.request({ url: String(url), credentials: "omit", redirect: "manual",
+      headers: Object.fromEntries(new Headers(init?.headers).entries()) });
+    const abort = () => { reject(signal?.reason); req.abort(); };
+    signal?.addEventListener("abort", abort, { once: true });
+    req.once("close", () => signal?.removeEventListener("abort", abort));
+    req.on("error", reject);
+    req.once("redirect", (status, _method, location) => {
+      resolve(new Response(null, { status, headers: { location } }));
+      req.abort();
+    });
+    req.once("response", res => {
+      if (res.statusCode !== 200) {
+        resolve(new Response(null, { status: res.statusCode }));
+        req.abort();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on("error", reject);
+      res.on("data", chunk => {
+        size += chunk.length;
+        if (size > 131072) {
+          reject(new Fault("VPB_RELEASE"));
+          req.abort();
+        } else chunks.push(chunk);
+      });
+      res.once("end", () => resolve(new Response(Buffer.concat(chunks))));
+    });
+    req.end();
+  });
+};
+
+function client(signal: AbortSignal, request: Request, timeout: number) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
+  return async (url: string) => {
     const res = await request(url, {
       signal: deadline,
-      redirect: "manual",
+      redirect: "manual", credentials: "omit", cache: "no-store",
       headers: {
         "User-Agent": "VAG-Desktop",
         Accept: url === api ? "application/vnd.github+json" : "application/octet-stream",
@@ -53,10 +93,26 @@ export async function latest(signal: AbortSignal, request = fetch) {
     if (res.status === 403 || res.status === 429 || res.status >= 500) throw new Error("unavailable");
     return res;
   };
-  try {
+}
+
+type Metadata = { kind: "stable"; version: string; digest: string; url: string; size: number }
+  | { kind: "none" | "offline"; version: string };
+export function releaseLookup(request: Request, now = Date.now) {
+  let cached: { expires: number; value: Metadata } | undefined;
+  return async (signal: AbortSignal, refresh = false): Promise<Metadata> => {
     signal.throwIfAborted();
-    const meta = await get(api);
-    if (meta.status === 404) return { kind: "none" as const, ...bundled };
+    if (!refresh && cached && cached.expires > now()) return cached.value;
+    const value = await metadata(signal, request);
+    if (value.kind !== "offline") cached = { expires: now() + 300_000, value };
+    return value;
+  };
+}
+export const lookup = releaseLookup(electronFetch);
+
+async function metadata(signal: AbortSignal, request: Request): Promise<Metadata> {
+  try {
+    const meta = await client(signal, request, 12000)(api);
+    if (meta.status === 404) return { kind: "none", version: bundled.version };
     check(meta.status === 200, "VPB_RELEASE");
     const metadata = await body(meta, 512 * 1024);
     let release;
@@ -87,30 +143,50 @@ export async function latest(signal: AbortSignal, request = fetch) {
         /^sha256:[a-f0-9]{64}$/.test(asset.digest),
       "VPB_RELEASE",
     );
-    let res = await get(url);
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      const location = res.headers.get("location");
-      check(
-        location &&
-          /^https:\/\/(release-assets\.githubusercontent\.com|objects\.githubusercontent\.com)\//.test(
-            location,
-          ),
-        "VPB_RELEASE",
-      );
-      res = await get(location);
-    }
-    check(res.status === 200, "VPB_RELEASE");
-    if (!res.body) throw new Fault("VPB_RELEASE");
-    const source = await body(res, 131072);
-    const digest = createHash("sha256").update(source).digest("hex");
-    check(source.length === asset.size && asset.digest === "sha256:" + digest, "VPB_DIGEST");
+    return { kind: "stable", version, url, size: asset.size, digest: asset.digest.slice(7) };
+  } catch (e) {
+    signal.throwIfAborted();
+    if (e instanceof Fault) throw e;
+    return { kind: "offline", version: bundled.version };
+  }
+}
+
+export async function download(asset: Extract<Metadata, { kind: "stable" }>, signal: AbortSignal, request = electronFetch) {
+  signal.throwIfAborted();
+  const get = client(signal, request, 30000);
+  const { version, url } = asset;
+  let res = await get(url);
+  if ([301, 302, 303, 307, 308].includes(res.status)) {
+    const location = res.headers.get("location");
     check(
-      source.toString().includes("def install(") &&
-        source.toString().includes("def download_binary(") &&
-        source.toString().endsWith("\n# VAG-VPB-1 " + version + "\n"),
+      location &&
+        /^https:\/\/(release-assets\.githubusercontent\.com|objects\.githubusercontent\.com)\//.test(
+          location,
+        ),
       "VPB_RELEASE",
     );
-    return { kind: "stable" as const, source, version, digest };
+    res = await get(location);
+  }
+  check(res.status === 200, "VPB_RELEASE");
+  if (!res.body) throw new Fault("VPB_RELEASE");
+  const source = await body(res, 131072);
+  const digest = createHash("sha256").update(source).digest("hex");
+  check(source.length === asset.size && asset.digest === digest, "VPB_DIGEST");
+  check(
+    source.toString().includes("def install(") &&
+      source.toString().includes("def download_binary(") &&
+      source.toString().endsWith("\n# VAG-VPB-1 " + version + "\n"),
+    "VPB_RELEASE",
+  );
+  return { kind: "stable" as const, source, version, digest };
+}
+
+export async function latest(signal: AbortSignal, request = electronFetch) {
+  try {
+    signal.throwIfAborted();
+    const meta = await metadata(signal, request);
+    if (meta.kind !== "stable") return { kind: meta.kind, ...bundled };
+    return await download(meta, signal, request);
   } catch (e) {
     signal.throwIfAborted();
     if (e instanceof Fault) throw e;
